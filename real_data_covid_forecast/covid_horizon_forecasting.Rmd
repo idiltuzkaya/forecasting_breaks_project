@@ -1,0 +1,790 @@
+---
+title: "US Weekly COVID-19 (Clean Active Window): Box–Cox Transformation & Multi-Horizon Forecasting"
+output:
+  html_notebook:
+    toc: true
+    toc_float: true
+    theme: flatly
+---
+
+This notebook operates on the **clean active reporting window** of US weekly COVID-19 cases (eliminating the 33 post-May-2023 zero weeks after CDC reporting ended), applies a leak-free Box–Cox transformation, and evaluates **ARIMA, ETS, Theta, Prophet, an Equal-Weight Combination (ARIMA + ETS + Theta + Prophet), and a Naive random-walk benchmark** across **5 window strategies** (`full`, `recursive`, `rolling_26`, `rolling_52`, `rolling_104`) and **3 forecast horizons** ($h = 1, 4, 8$ weeks).
+
+---
+
+## Cell 1: Setup, Packages & Parameters
+
+```{r setup, message=FALSE, warning=FALSE}
+suppressPackageStartupMessages({
+  library(forecast)     # BoxCox, InvBoxCox, auto.arima, ets, thetaf, dm.test
+  library(prophet)      # prophet piecewise-linear changepoint trend model
+  library(strucchange)  # breakpoints, Fstats, efp, sctest
+  library(tseries)      # kpss.test, pp.test
+  library(urca)         # ur.df, ur.za
+  library(dplyr)
+  library(tidyr)
+  library(ggplot2)
+  library(scales)
+})
+options(width = 150)
+
+OUT <- "output"
+dir.create(OUT, recursive = TRUE, showWarnings = FALSE)
+
+START_DATE  <- as.Date("2020-03-01")
+CUTOFF_DATE <- as.Date("2023-05-14")   # last active US reporting date (eliminates 33 zero weeks)
+TRAIN_END   <- 104L                    # 2 full years (2020-03-02 to 2022-02-21); 63 test weeks
+H_VEC       <- c(1L, 4L, 8L)
+ALPHA       <- 0.05
+TRIM        <- 0.15
+
+STRATEGIES <- list(
+  full        = list(type = "full",      window = NA_integer_),
+  recursive   = list(type = "recursive", window = NA_integer_),
+  rolling_26  = list(type = "rolling",   window = 26L),
+  rolling_52  = list(type = "rolling",   window = 52L),
+  rolling_104 = list(type = "rolling",   window = 104L)
+)
+```
+
+---
+
+## Cell 2: Load Data & Eliminate the Post-May-2023 Zero Series
+
+```{r load-clean-data, fig.width=9.5, fig.height=4.2}
+COVID_CACHE <- file.path("..", "real_data", "data", "covid.csv")
+OWID_URL    <- "https://catalog.ourworldindata.org/garden/covid/latest/compact/compact.csv"
+
+if (file.exists(COVID_CACHE)) {
+  raw <- read.csv(COVID_CACHE, stringsAsFactors = FALSE)
+  d <- data.frame(date = as.Date(raw[[1]]), cases = as.numeric(raw[[2]]))
+} else {
+  w <- read.csv(OWID_URL, stringsAsFactors = FALSE)
+  w <- w[!is.na(w$country) & w$country == "United States", ]
+  d <- data.frame(date = as.Date(w$date), cases = as.numeric(w$new_cases))
+}
+
+# Restrict strictly to the active reporting window (Mar 2020 – May 14, 2023)
+d <- d[!is.na(d$date) & d$date >= START_DATE & d$date <= CUTOFF_DATE, ]
+cat("Daily NAs in active window:", sum(is.na(d$cases)), "\n")
+d$cases[is.na(d$cases)] <- 0
+
+wk  <- as.Date(cut(d$date, "week"))   # Monday-start weeks
+cnt <- table(wk)
+w   <- aggregate(cases ~ wk, data = data.frame(wk, cases = d$cases), sum)
+names(w) <- c("date", "cases")
+if (any(cnt > 1)) w <- w[cnt[as.character(w$date)] == 7, ]  # full 7-day weeks only
+w <- w[order(w$date), ]
+rownames(w) <- NULL
+
+y_raw <- w$cases
+dates <- w$date
+n     <- length(y_raw)
+
+stopifnot(all(y_raw > 0))  # verify zero series is completely eliminated
+
+cat(sprintf("Clean active weekly series: n = %d weeks (%s to %s)\n", n, min(dates), max(dates)))
+cat(sprintf("Zero-count weeks: %d | Min = %s | Median = %s | Max = %s\n",
+            sum(y_raw == 0), format(min(y_raw), big.mark = ","),
+            format(median(y_raw), big.mark = ","), format(max(y_raw), big.mark = ",")))
+cat(sprintf("Train/Test split: train = 1..%d (%s to %s) | test = %d..%d (%d weeks, %s to %s)\n",
+            TRAIN_END, format(dates[1]), format(dates[TRAIN_END]),
+            TRAIN_END + 1, n, n - TRAIN_END, format(dates[TRAIN_END + 1]), format(dates[n])))
+
+p_clean <- ggplot(w, aes(x = date, y = cases / 1e6)) +
+  annotate("rect", xmin = dates[TRAIN_END], xmax = max(dates),
+           ymin = -Inf, ymax = Inf, fill = "#1E2D40", alpha = 0.06) +
+  geom_line(colour = "#1E2D40", linewidth = 0.65) +
+  geom_vline(xintercept = dates[TRAIN_END], colour = "#d43c3d", linetype = "dashed", linewidth = 0.6) +
+  annotate("text", x = dates[TRAIN_END] + 18, y = 5.2, hjust = 0, size = 3.1,
+           fontface = "bold", colour = "#b32425",
+           label = sprintf("Evaluation period\n(%d weeks: %s – %s)",
+                           n - TRAIN_END, format(dates[TRAIN_END + 1], "%b %Y"), format(max(dates), "%b %Y"))) +
+  scale_x_date(date_breaks = "6 months", date_labels = "%b\n%Y") +
+  scale_y_continuous(labels = label_number(suffix = "M", accuracy = 0.1)) +
+  labs(
+    title    = "Clean Active US Weekly COVID-19 Cases (Zero Series Eliminated)",
+    subtitle = sprintf("n = %d full weeks (%s to %s) | 0 NAs, 0 zero weeks | Train/Test split at t = %d",
+                       n, format(min(dates)), format(max(dates)), TRAIN_END),
+    x = NULL, y = "Weekly new cases (millions)"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(plot.title = element_text(face = "bold", colour = "#1E2D40"),
+        plot.subtitle = element_text(colour = "#4a5568", size = 9.5),
+        panel.grid.minor = element_blank())
+
+ggsave(file.path(OUT, "0_clean_series_split.png"), p_clean, width = 9.5, height = 4.2, dpi = 300)
+p_clean
+```
+
+---
+
+## Cell 3: Leak-Free Box–Cox Transformation & Stationarity Verification
+
+Box–Cox $\lambda$ is estimated strictly on the training period (`1:TRAIN_END`) using Guerrero's method to avoid look-ahead leakage, then applied to `cases + 1`.
+
+```{r transform-and-check, fig.width=9.5, fig.height=4.0}
+lambda_bc <- BoxCox.lambda(y_raw[1:TRAIN_END] + 1, method = "guerrero")
+y_bc      <- as.numeric(BoxCox(y_raw + 1, lambda_bc))
+
+cat(sprintf("Guerrero Box-Cox lambda (estimated on train 1:%d) = %.4f\n", TRAIN_END, lambda_bc))
+cat(sprintf("For reference, full active-window lambda (1:%d) = %.4f\n",
+            n, BoxCox.lambda(y_raw + 1, method = "guerrero")))
+
+# Stationarity check on clean transformed series
+adf_t <- ur.df(y_bc, type = "trend", lags = 8, selectlags = "AIC")
+adf_d <- ur.df(y_bc, type = "drift", lags = 8, selectlags = "AIC")
+pp    <- suppressWarnings(pp.test(y_bc))
+kl    <- suppressWarnings(kpss.test(y_bc, null = "Level"))
+kt    <- suppressWarnings(kpss.test(y_bc, null = "Trend"))
+za    <- ur.za(y_bc, model = "both", lag = 4)
+
+ur_clean <- data.frame(
+  series           = "clean_boxcox",
+  lambda           = round(lambda_bc, 4),
+  ADF_trend_stat   = round(adf_t@teststat[1], 3),
+  ADF_trend_cv5    = adf_t@cval[1, 2],
+  ADF_drift_stat   = round(adf_d@teststat[1], 3),
+  ADF_drift_cv5    = adf_d@cval[1, 2],
+  PP_p             = signif(pp$p.value, 3),
+  KPSS_level_p     = signif(kl$p.value, 3),
+  KPSS_trend_p     = signif(kt$p.value, 3),
+  ZA_stat          = round(za@teststat, 3),
+  ZA_cv5           = za@cval[2],
+  ZA_break_date    = format(dates[za@bpoint]),
+  votes_stationary = sum(adf_d@teststat[1] < adf_d@cval[1, 2], pp$p.value < ALPHA, kl$p.value > ALPHA),
+  stringsAsFactors = FALSE
+)
+print(t(ur_clean), quote = FALSE)
+write.csv(ur_clean, file.path(OUT, "0_clean_stationarity_check.csv"), row.names = FALSE)
+
+# Bai-Perron trend breaks on clean transformed series
+bpt <- breakpoints(y ~ t, data = data.frame(y = y_bc, t = seq_len(n)), h = TRIM)
+br_idx <- na.omit(bpt$breakpoints)
+cat("Bai-Perron trend breaks on clean Box-Cox series:",
+    if (length(br_idx)) paste(format(dates[br_idx]), collapse = ", ") else "none", "\n")
+
+p_bc <- ggplot(data.frame(date = dates, y = y_bc), aes(date, y)) +
+  annotate("rect", xmin = dates[TRAIN_END], xmax = max(dates),
+           ymin = -Inf, ymax = Inf, fill = "#1E2D40", alpha = 0.06) +
+  geom_line(colour = "#1E2D40", linewidth = 0.65) +
+  geom_vline(xintercept = dates[br_idx], colour = "#d43c3d", linetype = "dashed", linewidth = 0.5) +
+  geom_vline(xintercept = dates[TRAIN_END], colour = "#2b6cb0", linetype = "solid", linewidth = 0.65) +
+  scale_x_date(date_breaks = "6 months", date_labels = "%b\n%Y") +
+  labs(
+    title    = sprintf("Clean Box-Cox Transformed Series (lambda = %.3f; %d/3 level votes)", lambda_bc, ur_clean$votes_stationary),
+    subtitle = sprintf("Red dashed: Bai-Perron trend breaks | Blue solid: Train/Test split (%s)", format(dates[TRAIN_END])),
+    x = NULL, y = "Box-Cox transformed cases"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(plot.title = element_text(face = "bold", colour = "#1E2D40"),
+        plot.subtitle = element_text(colour = "#4a5568", size = 9.5),
+        panel.grid.minor = element_blank())
+
+ggsave(file.path(OUT, "1_clean_transformed_series.png"), p_bc, width = 9.5, height = 4.0, dpi = 300)
+p_bc
+```
+
+---
+
+## Cell 4: Rolling-Origin Forecasting Engine (Models × Windows × Horizons)
+
+Models evaluated on the Box–Cox scale (`y_bc`), with forecasts also back-transformed to original weekly counts via `pmax(0, InvBoxCox(pred_bc, lambda_bc) - 1)`:
+
+- **ARIMA** (`forecast::auto.arima`, exact likelihood `approximation = FALSE`)
+- **ETS** (`forecast::ets`)
+- **Theta** (`forecast::thetaf`)
+- **Prophet** (`prophet::prophet`, piecewise-linear changepoint trend model; weekly/daily/yearly seasonality disabled for consistent non-seasonal weekly comparison across all windows)
+- **Combo** (equal-weight combination of **ARIMA + ETS + Theta + Prophet**)
+- **Naive** (random-walk benchmark `y[origin]`, used for MASE and baseline comparison)
+
+```{r forecast-engine}
+fit_predict_maxh <- function(train, train_dates, model_name, max_h) {
+  out <- tryCatch({
+    if (model_name == "ARIMA") {
+      fit <- auto.arima(train, stepwise = TRUE, approximation = FALSE)
+      as.numeric(forecast(fit, h = max_h)$mean)
+    } else if (model_name == "ETS") {
+      fit <- ets(train)
+      as.numeric(forecast(fit, h = max_h)$mean)
+    } else if (model_name == "Theta") {
+      as.numeric(thetaf(train, h = max_h)$mean)
+    } else if (model_name == "Prophet") {
+      df_p <- data.frame(ds = train_dates, y = as.numeric(train))
+      fit  <- suppressMessages(suppressWarnings(
+        prophet(df_p,
+                yearly.seasonality  = FALSE,
+                weekly.seasonality  = FALSE,
+                daily.seasonality   = FALSE,
+                uncertainty.samples = 0)
+      ))
+      fut <- make_future_dataframe(fit, periods = max_h, freq = "week", include_history = FALSE)
+      as.numeric(predict(fit, fut)$yhat)
+    } else {
+      stop("Unknown model: ", model_name)
+    }
+  }, error = function(e) rep(NA_real_, max_h))
+  out
+}
+
+inv_bc_cases <- function(z, lam) {
+  # Guard against negative values inside (lam * z + 1) when lam > 0
+  base <- lam * z + 1
+  raw  <- ifelse(base <= 0, 0, InvBoxCox(z, lam) - 1)
+  pmax(0, raw)
+}
+
+run_all_forecasts <- function(y_bc, y_raw, dates, train_end, h_vec, strategies, lambda_bc) {
+  n     <- length(y_bc)
+  max_h <- max(h_vec)
+  base_models <- c("ARIMA", "ETS", "Theta", "Prophet")
+  records <- list()
+  idx <- 0L
+
+  # 1. Fixed-origin ("full") strategy: fit ONCE on 1:train_end and forecast through n
+  h_full_max <- n - train_end
+  train_full <- y_bc[1:train_end]
+  dates_full <- dates[1:train_end]
+  full_fc <- lapply(base_models, function(m) fit_predict_maxh(train_full, dates_full, m, h_full_max))
+  names(full_fc) <- base_models
+
+  for (h in h_vec) {
+    origins <- train_end:(n - h)
+    targets <- origins + h
+    steps   <- targets - train_end
+    for (m in base_models) {
+      p_bc <- full_fc[[m]][steps]
+      idx <- idx + 1L
+      records[[idx]] <- data.frame(
+        model = m, window = "full", h = h,
+        origin_idx = origins, target_idx = targets,
+        target_date = dates[targets],
+        actual_bc = y_bc[targets], pred_bc = p_bc,
+        actual_cases = y_raw[targets], pred_cases = inv_bc_cases(p_bc, lambda_bc),
+        stringsAsFactors = FALSE
+      )
+    }
+    # Equal-weight Combo (ARIMA + ETS + Theta + Prophet) for full
+    p_combo <- rowMeans(cbind(
+      full_fc[["ARIMA"]][steps],
+      full_fc[["ETS"]][steps],
+      full_fc[["Theta"]][steps],
+      full_fc[["Prophet"]][steps]
+    ), na.rm = TRUE)
+    idx <- idx + 1L
+    records[[idx]] <- data.frame(
+      model = "Combo", window = "full", h = h,
+      origin_idx = origins, target_idx = targets,
+      target_date = dates[targets],
+      actual_bc = y_bc[targets], pred_bc = p_combo,
+      actual_cases = y_raw[targets], pred_cases = inv_bc_cases(p_combo, lambda_bc),
+      stringsAsFactors = FALSE
+    )
+  }
+
+  # 2. Dynamic strategies (recursive, rolling_26, rolling_52, rolling_104)
+  dyn_names <- setdiff(names(strategies), "full")
+  all_origins <- train_end:(n - min(h_vec))
+
+  for (w_name in dyn_names) {
+    s <- strategies[[w_name]]
+    # Store matrix [origin_pos x max_h] for each base model
+    fc_mats <- lapply(base_models, function(m) matrix(NA_real_, nrow = length(all_origins), ncol = max_h))
+    names(fc_mats) <- base_models
+
+    for (i in seq_along(all_origins)) {
+      orig <- all_origins[i]
+      win_idx <- if (s$type == "recursive") {
+        1L:orig
+      } else {
+        max(1L, orig - s$window + 1L):orig
+      }
+      tr    <- y_bc[win_idx]
+      tr_dt <- dates[win_idx]
+      for (m in base_models) {
+        fc_mats[[m]][i, ] <- fit_predict_maxh(tr, tr_dt, m, max_h)
+      }
+    }
+
+    for (h in h_vec) {
+      valid_i <- which(all_origins + h <= n)
+      origins <- all_origins[valid_i]
+      targets <- origins + h
+
+      for (m in base_models) {
+        p_bc <- fc_mats[[m]][valid_i, h]
+        idx <- idx + 1L
+        records[[idx]] <- data.frame(
+          model = m, window = w_name, h = h,
+          origin_idx = origins, target_idx = targets,
+          target_date = dates[targets],
+          actual_bc = y_bc[targets], pred_bc = p_bc,
+          actual_cases = y_raw[targets], pred_cases = inv_bc_cases(p_bc, lambda_bc),
+          stringsAsFactors = FALSE
+        )
+      }
+      # Equal-weight Combo (ARIMA + ETS + Theta + Prophet)
+      p_combo <- rowMeans(cbind(
+        fc_mats[["ARIMA"]][valid_i, h],
+        fc_mats[["ETS"]][valid_i, h],
+        fc_mats[["Theta"]][valid_i, h],
+        fc_mats[["Prophet"]][valid_i, h]
+      ), na.rm = TRUE)
+      idx <- idx + 1L
+      records[[idx]] <- data.frame(
+        model = "Combo", window = w_name, h = h,
+        origin_idx = origins, target_idx = targets,
+        target_date = dates[targets],
+        actual_bc = y_bc[targets], pred_bc = p_combo,
+        actual_cases = y_raw[targets], pred_cases = inv_bc_cases(p_combo, lambda_bc),
+        stringsAsFactors = FALSE
+      )
+    }
+  }
+
+  # 3. Naive random-walk benchmark (y_hat(t+h|t) = y_t)
+  for (h in h_vec) {
+    origins <- train_end:(n - h)
+    targets <- origins + h
+    p_bc    <- y_bc[origins]
+    idx <- idx + 1L
+    records[[idx]] <- data.frame(
+      model = "Naive", window = "benchmark", h = h,
+      origin_idx = origins, target_idx = targets,
+      target_date = dates[targets],
+      actual_bc = y_bc[targets], pred_bc = p_bc,
+      actual_cases = y_raw[targets], pred_cases = y_raw[origins],
+      stringsAsFactors = FALSE
+    )
+  }
+
+  do.call(rbind, records)
+}
+
+t0 <- Sys.time()
+fc_all <- run_all_forecasts(y_bc, y_raw, dates, TRAIN_END, H_VEC, STRATEGIES, lambda_bc)
+cat(sprintf("Completed %d forecast rows in %.1f sec\n",
+            nrow(fc_all), as.numeric(difftime(Sys.time(), t0, units = "secs"))))
+write.csv(fc_all, file.path(OUT, "forecasts_all.csv"), row.names = FALSE)
+```
+
+---
+
+## Cell 5: Compute Error Metrics (Transformed & Original Scales) + Diebold–Mariano Tests
+
+Metrics reported for every `(h, model, window)`:
+
+- **Box–Cox scale (primary, variance-stabilized):** `RMSE`, `MAE`, `MASE` (scaled by in-sample training naive MAE), `ME` (bias), `SD_err`
+- **Original weekly case-count scale:** `RMSE_cases`, `MAE_cases`, `MAPE (%)`, `sMAPE (%)`, `MASE_cases`, `ME_cases` (bias)
+- **Diebold–Mariano (DM) tests:** (1) each window vs. `recursive` within the same model (`DM_vs_rec`), and (2) each candidate vs. the horizon winner (`DM_vs_best`). Negative DM means the candidate has lower MSE than the reference.
+
+```{r metrics-and-dm}
+# In-sample 1-step naive MAE on training set (for Hyndman-Koehler MASE)
+scale_bc    <- mean(abs(diff(y_bc[1:TRAIN_END])))
+scale_cases <- mean(abs(diff(y_raw[1:TRAIN_END])))
+
+metrics <- fc_all %>%
+  mutate(
+    err_bc    = actual_bc - pred_bc,
+    err_cases = actual_cases - pred_cases
+  ) %>%
+  group_by(h, model, window) %>%
+  summarise(
+    n_eval     = sum(!is.na(err_bc)),
+    RMSE_bc    = sqrt(mean(err_bc^2, na.rm = TRUE)),
+    MAE_bc     = mean(abs(err_bc), na.rm = TRUE),
+    MASE_bc    = MAE_bc / scale_bc,
+    ME_bc      = mean(err_bc, na.rm = TRUE),
+    SD_err_bc  = sd(err_bc, na.rm = TRUE),
+    RMSE_cases = sqrt(mean(err_cases^2, na.rm = TRUE)),
+    MAE_cases  = mean(abs(err_cases), na.rm = TRUE),
+    MAPE_pct   = 100 * mean(abs(err_cases) / pmax(actual_cases, 1), na.rm = TRUE),
+    sMAPE_pct  = 100 * mean(2 * abs(err_cases) / pmax(abs(actual_cases) + abs(pred_cases), 1), na.rm = TRUE),
+    MASE_cases = MAE_cases / scale_cases,
+    ME_cases   = mean(err_cases, na.rm = TRUE),
+    .groups    = "drop"
+  ) %>%
+  group_by(h) %>%
+  arrange(RMSE_bc, .by_group = TRUE) %>%
+  mutate(rank_RMSE_bc = row_number(),
+         rank_MAE_bc  = rank(MAE_bc, ties.method = "min"),
+         rank_RMSE_cases = rank(RMSE_cases, ties.method = "min")) %>%
+  ungroup()
+
+# Diebold-Mariano helper (e1 vs e2; stat < 0 => e1 beats e2 in MSE)
+safe_dm <- function(e1, e2, h) {
+  ok <- !is.na(e1) & !is.na(e2)
+  e1 <- e1[ok]; e2 <- e2[ok]
+  if (length(e1) < 10 || all(abs(e1 - e2) < 1e-12)) return(c(stat = NA_real_, p = NA_real_))
+  res <- tryCatch(dm.test(e1, e2, h = h, power = 2), error = function(e) NULL)
+  if (is.null(res)) return(c(stat = NA_real_, p = NA_real_))
+  c(stat = unname(as.numeric(res$statistic)), p = unname(as.numeric(res$p.value)))
+}
+
+# DM tests: (A) within-model vs recursive, (B) vs horizon winner (on Box-Cox errors)
+best_by_h <- metrics %>% filter(rank_RMSE_bc == 1)
+
+dm_rows <- list()
+for (i in seq_len(nrow(metrics))) {
+  r <- metrics[i, ]
+  e_cand <- fc_all %>%
+    filter(h == r$h, model == r$model, window == r$window) %>%
+    arrange(target_idx) %>%
+    mutate(err = actual_bc - pred_bc) %>%
+    pull(err)
+
+  # vs recursive (same model)
+  if (r$model != "Naive" && r$window != "recursive") {
+    e_rec <- fc_all %>%
+      filter(h == r$h, model == r$model, window == "recursive") %>%
+      arrange(target_idx) %>%
+      mutate(err = actual_bc - pred_bc) %>%
+      pull(err)
+    dm_rec <- safe_dm(e_cand, e_rec, r$h)
+  } else {
+    dm_rec <- c(stat = NA_real_, p = NA_real_)
+  }
+
+  # vs horizon winner
+  b <- best_by_h %>% filter(h == r$h)
+  if (!(r$model == b$model && r$window == b$window)) {
+    e_best <- fc_all %>%
+      filter(h == r$h, model == b$model, window == b$window) %>%
+      arrange(target_idx) %>%
+      mutate(err = actual_bc - pred_bc) %>%
+      pull(err)
+    dm_best <- safe_dm(e_cand, e_best, r$h)
+  } else {
+    dm_best <- c(stat = NA_real_, p = NA_real_)
+  }
+
+  # vs naive benchmark
+  if (r$model != "Naive") {
+    e_nv <- fc_all %>%
+      filter(h == r$h, model == "Naive") %>%
+      arrange(target_idx) %>%
+      mutate(err = actual_bc - pred_bc) %>%
+      pull(err)
+    dm_nv <- safe_dm(e_cand, e_nv, r$h)
+  } else {
+    dm_nv <- c(stat = NA_real_, p = NA_real_)
+  }
+
+  dm_rows[[i]] <- data.frame(
+    DM_vs_rec_stat   = round(dm_rec["stat"], 3),
+    DM_vs_rec_p      = signif(dm_rec["p"], 3),
+    DM_vs_best_stat  = round(dm_best["stat"], 3),
+    DM_vs_best_p     = signif(dm_best["p"], 3),
+    DM_vs_naive_stat = round(dm_nv["stat"], 3),
+    DM_vs_naive_p    = signif(dm_nv["p"], 3)
+  )
+}
+
+metrics_full <- bind_cols(metrics, bind_rows(dm_rows))
+write.csv(metrics_full, file.path(OUT, "metrics_by_horizon.csv"), row.names = FALSE)
+write.csv(best_by_h,    file.path(OUT, "best_models_by_horizon.csv"), row.names = FALSE)
+
+# Sensitivity check: 3-model mean (ARIMA+ETS+Theta), 4-model mean, 4-model median
+combo_sens <- fc_all %>%
+  filter(model %in% c("ARIMA", "ETS", "Theta", "Prophet"), window != "full") %>%
+  select(h, window, target_idx, actual_bc, model, pred_bc) %>%
+  pivot_wider(names_from = model, values_from = pred_bc) %>%
+  rowwise() %>%
+  mutate(
+    Combo3_mean   = mean(c(ARIMA, ETS, Theta)),
+    Combo4_mean   = mean(c(ARIMA, ETS, Theta, Prophet)),
+    Combo4_median = median(c(ARIMA, ETS, Theta, Prophet))
+  ) %>%
+  ungroup() %>%
+  pivot_longer(c(Combo3_mean, Combo4_mean, Combo4_median), names_to = "combo_type", values_to = "pred") %>%
+  left_join(
+    fc_all %>% filter(model == "Naive") %>% transmute(h, target_idx, e_naive = actual_bc - pred_bc),
+    by = c("h", "target_idx")
+  ) %>%
+  mutate(err = actual_bc - pred) %>%
+  group_by(h, combo_type, window) %>%
+  arrange(target_idx, .by_group = TRUE) %>%
+  summarise(
+    RMSE = round(sqrt(mean(err^2)), 4),
+    MAE  = round(mean(abs(err)), 4),
+    Bias = round(mean(err), 4),
+    DM_vs_naive_p = signif(safe_dm(err, e_naive, first(h))["p"], 3),
+    .groups = "drop"
+  ) %>%
+  group_by(h, combo_type) %>% slice_min(RMSE, n = 1, with_ties = FALSE) %>% ungroup()
+write.csv(combo_sens, file.path(OUT, "combo_sensitivity.csv"), row.names = FALSE)
+
+cat("=== BEST MODEL x WINDOW PER HORIZON (by Box-Cox RMSE) ===\n")
+print(
+  metrics_full %>%
+    filter(rank_RMSE_bc == 1) %>%
+    select(h, model, window, n_eval, RMSE_bc, MAE_bc, MASE_bc, ME_bc,
+           RMSE_cases, MAE_cases, MAPE_pct, sMAPE_pct),
+  n = Inf, width = 150
+)
+```
+
+---
+
+## Cell 6: Full Leaderboards per Horizon & Simulation Rule Check
+
+```{r leaderboards}
+for (hh in H_VEC) {
+  cat(sprintf("\n==================== HORIZON h = %d ====================\n", hh))
+  tab <- metrics_full %>%
+    filter(h == hh) %>%
+    select(rank_RMSE_bc, model, window, RMSE_bc, MAE_bc, MASE_bc, ME_bc,
+           RMSE_cases, MAPE_pct, sMAPE_pct, DM_vs_rec_p, DM_vs_best_p) %>%
+    mutate(across(c(RMSE_bc, MAE_bc, MASE_bc, ME_bc), ~ round(.x, 3)),
+           RMSE_cases = round(RMSE_cases, 0),
+           MAPE_pct   = round(MAPE_pct, 1),
+           sMAPE_pct  = round(sMAPE_pct, 1))
+  print(as.data.frame(tab), row.names = FALSE)
+}
+
+# Check Chapter 4 simulation rules:
+#   Rule 1: Recursive wins at h = 1
+#   Rule 2: Rolling-52 beats recursive at h >= 4 (trend shifts)
+#   Rule 3: Full-sample is never competitive; rolling-26 is weak beyond h = 1
+cat("\n=== CHECK AGAINST CHAPTER 4 SIMULATION RULES (within each model) ===\n")
+sim_check <- metrics_full %>%
+  filter(model != "Naive") %>%
+  select(h, model, window, RMSE_bc) %>%
+  pivot_wider(names_from = window, values_from = RMSE_bc) %>%
+  mutate(
+    roll52_vs_rec_pct = round(100 * (rolling_52 - recursive) / recursive, 1),
+    roll26_vs_rec_pct = round(100 * (rolling_26 - recursive) / recursive, 1),
+    best_window = c("full", "recursive", "rolling_26", "rolling_52", "rolling_104")[
+      max.col(-cbind(full, recursive, rolling_26, rolling_52, rolling_104), ties.method = "first")
+    ]
+  )
+print(as.data.frame(sim_check), row.names = FALSE)
+write.csv(sim_check, file.path(OUT, "simulation_rule_check.csv"), row.names = FALSE)
+```
+
+---
+
+## Cell 7: Per-Horizon Plots (Forecasts & Errors) + Overall RMSE Comparison
+
+We produce one dedicated 2-panel plot per horizon ($h = 1, 4, 8$) comparing Actual vs. the horizon winner and best model from each model family (top panel) alongside the winner's forecast errors over time (bottom panel), plus a cross-horizon Model × Window RMSE summary plot.
+
+```{r per-horizon-plots, fig.width=10, fig.height=6.2}
+model_cols <- c(
+  "Actual"  = "#111827",
+  "ARIMA"   = "#1E2D40",
+  "ETS"     = "#2b6cb0",
+  "Theta"   = "#d97706",
+  "Prophet" = "#7c3aed",
+  "Combo"   = "#0f766e",
+  "Naive"   = "#94a3b8"
+)
+
+make_horizon_plot <- function(hh) {
+  # Best window for each model family at horizon hh
+  top_per_model <- metrics_full %>%
+    filter(h == hh) %>%
+    group_by(model) %>%
+    slice_min(RMSE_bc, n = 1, with_ties = FALSE) %>%
+    ungroup()
+
+  winner <- top_per_model %>% slice_min(RMSE_bc, n = 1, with_ties = FALSE)
+  win_lbl <- sprintf("%s (%s)", winner$model, winner$window)
+
+  # Build series table for plotting (Box-Cox scale & original cases)
+  actual_df <- fc_all %>%
+    filter(h == hh, model == winner$model, window == winner$window) %>%
+    transmute(date = target_date, series = "Actual",
+              val_bc = actual_bc, val_cases = actual_cases / 1e3)
+
+  pred_df <- fc_all %>%
+    filter(h == hh) %>%
+    inner_join(top_per_model %>% select(model, window, RMSE_bc), by = c("model", "window")) %>%
+    mutate(
+      is_win = (model == winner$model & window == winner$window),
+      series = ifelse(is_win,
+                      sprintf("WINNER: %s (%s) [RMSE=%.2f]", model, window, RMSE_bc),
+                      sprintf("%s (%s) [RMSE=%.2f]", model, window, RMSE_bc))
+    ) %>%
+    transmute(date = target_date, model, series, is_win,
+              val_bc = pred_bc, val_cases = pred_cases / 1e3)
+
+  # Forecast errors of winner vs recursive baseline (same model, or ETS/ARIMA if Naive won)
+  win_err <- fc_all %>%
+    filter(h == hh, model == winner$model, window == winner$window) %>%
+    transmute(date = target_date,
+              panel = "Forecast Error (Actual − Predicted, Box-Cox scale)",
+              series = win_lbl,
+              value = actual_bc - pred_bc)
+
+  # Combine into a 2-facet plot: Panel A = Actual vs Top Models (Box-Cox); Panel B = Winner Errors
+  panel_a_actual <- actual_df %>%
+    transmute(date, panel = sprintf("A. Actual vs. Best-Window Forecasts (h = %d weeks, Box-Cox scale)", hh),
+              series = "Actual", value = val_bc, lw = 0.95, lt = "solid")
+
+  panel_a_preds <- pred_df %>%
+    transmute(date, panel = sprintf("A. Actual vs. Best-Window Forecasts (h = %d weeks, Box-Cox scale)", hh),
+              series = series, value = val_bc,
+              lw = ifelse(is_win, 0.85, 0.50),
+              lt = ifelse(model == "Naive", "dotted", ifelse(is_win, "solid", "dashed")))
+
+  panel_a <- bind_rows(panel_a_actual, panel_a_preds)
+
+  # Color palette keyed to exact series labels
+  pal <- c("Actual" = "#111827")
+  for (r in seq_len(nrow(top_per_model))) {
+    m <- top_per_model$model[r]
+    w_s <- top_per_model$window[r]
+    rm_v <- top_per_model$RMSE_bc[r]
+    lbl <- ifelse(m == winner$model && w_s == winner$window,
+                  sprintf("WINNER: %s (%s) [RMSE=%.2f]", m, w_s, rm_v),
+                  sprintf("%s (%s) [RMSE=%.2f]", m, w_s, rm_v))
+    pal[lbl] <- ifelse(m == winner$model && w_s == winner$window, "#d43c3d", model_cols[m])
+  }
+
+  p1 <- ggplot(panel_a, aes(x = date, y = value, colour = series, linewidth = lw, linetype = lt)) +
+    geom_line() +
+    scale_colour_manual(values = pal, name = NULL) +
+    scale_linewidth_identity() +
+    scale_linetype_identity() +
+    scale_x_date(date_breaks = "2 months", date_labels = "%b\n%Y") +
+    labs(
+      title    = sprintf("Horizon h = %d Week(s) Ahead — Best Model: %s (%s)", hh, winner$model, winner$window),
+      subtitle = sprintf("Winner metrics — Box-Cox: RMSE = %.2f, MAE = %.2f, MASE = %.2f | Cases: RMSE = %s, MAPE = %.1f%%, sMAPE = %.1f%%",
+                         winner$RMSE_bc, winner$MAE_bc, winner$MASE_bc,
+                         format(round(winner$RMSE_cases), big.mark = ","),
+                         winner$MAPE_pct, winner$sMAPE_pct),
+      x = NULL, y = "Box-Cox scale"
+    ) +
+    theme_minimal(base_size = 10.5) +
+    theme(
+      plot.title = element_text(face = "bold", colour = "#1E2D40"),
+      plot.subtitle = element_text(colour = "#4a5568", size = 9),
+      legend.position = "bottom",
+      legend.text = element_text(size = 8.2),
+      panel.grid.minor = element_blank()
+    ) +
+    guides(colour = guide_legend(ncol = 3, override.aes = list(linewidth = 0.9)))
+
+  ggsave(file.path(OUT, sprintf("plot_h%d_forecasts.png", hh)), p1, width = 10, height = 4.9, dpi = 300)
+  print(p1)
+
+  # Separate original-scale cases plot for the horizon winner + actual + naive
+  orig_df <- bind_rows(
+    actual_df %>% transmute(date, label = "Actual weekly cases", cases_k = val_cases),
+    fc_all %>% filter(h == hh, model == winner$model, window == winner$window) %>%
+      transmute(date = target_date, label = sprintf("Winner: %s (%s)", winner$model, winner$window), cases_k = pred_cases / 1e3),
+    fc_all %>% filter(h == hh, model == "Naive") %>%
+      transmute(date = target_date, label = "Naive (RW)", cases_k = pred_cases / 1e3)
+  )
+  p_orig <- ggplot(orig_df, aes(x = date, y = cases_k, colour = label, linetype = label)) +
+    geom_line(linewidth = 0.75) +
+    scale_colour_manual(values = setNames(c("#111827", "#d43c3d", "#94a3b8"),
+                                          c("Actual weekly cases",
+                                            sprintf("Winner: %s (%s)", winner$model, winner$window),
+                                            "Naive (RW)")), name = NULL) +
+    scale_linetype_manual(values = setNames(c("solid", "solid", "dotted"),
+                                            c("Actual weekly cases",
+                                              sprintf("Winner: %s (%s)", winner$model, winner$window),
+                                              "Naive (RW)")), name = NULL) +
+    scale_x_date(date_breaks = "2 months", date_labels = "%b\n%Y") +
+    scale_y_continuous(labels = label_number(suffix = "k")) +
+    labs(
+      title = sprintf("Horizon h = %d — Back-Transformed Forecasts (Original Weekly Case Counts)", hh),
+      subtitle = sprintf("Winner %s (%s): MAE = %s cases/wk | RMSE = %s cases/wk | sMAPE = %.1f%%",
+                         winner$model, winner$window,
+                         format(round(winner$MAE_cases), big.mark = ","),
+                         format(round(winner$RMSE_cases), big.mark = ","),
+                         winner$sMAPE_pct),
+      x = NULL, y = "Weekly new cases (thousands)"
+    ) +
+    theme_minimal(base_size = 10.5) +
+    theme(plot.title = element_text(face = "bold", colour = "#1E2D40"),
+          plot.subtitle = element_text(colour = "#4a5568", size = 9),
+          legend.position = "bottom", panel.grid.minor = element_blank())
+  ggsave(file.path(OUT, sprintf("plot_h%d_cases.png", hh)), p_orig, width = 9.5, height = 4.0, dpi = 300)
+}
+
+for (hh in H_VEC) make_horizon_plot(hh)
+```
+
+---
+
+## Cell 8: Model × Window RMSE Comparison & Error Diagnostics Across Horizons
+
+```{r summary-error-plots, fig.width=10, fig.height=4.8}
+# 1. Faceted Model x Window RMSE bar chart across h = 1, 4, 8 (with Naive reference line)
+naive_ref <- metrics_full %>%
+  filter(model == "Naive") %>%
+  transmute(h_lab = factor(paste0("h = ", h, " week(s)"),
+                           levels = paste0("h = ", H_VEC, " week(s)")),
+            RMSE_bc)
+
+plot_df <- metrics_full %>%
+  filter(model != "Naive", window != "full") %>%
+  mutate(
+    h_lab  = factor(paste0("h = ", h, " week(s)"), levels = paste0("h = ", H_VEC, " week(s)")),
+    window = factor(window, levels = c("recursive", "rolling_104", "rolling_52", "rolling_26")),
+    model  = factor(model,  levels = c("ARIMA", "ETS", "Theta", "Prophet", "Combo"))
+  )
+
+full_rng <- range(metrics_full$RMSE_bc[metrics_full$window == "full"], na.rm = TRUE)
+p_comp <- ggplot(plot_df, aes(x = window, y = RMSE_bc, fill = model)) +
+  geom_col(position = position_dodge(width = 0.80), width = 0.74) +
+  geom_hline(data = naive_ref, aes(yintercept = RMSE_bc),
+             colour = "#d43c3d", linetype = "dashed", linewidth = 0.65) +
+  facet_wrap(~ h_lab, scales = "free_y", ncol = 3) +
+  scale_fill_manual(values = c("ARIMA" = "#1E2D40", "ETS" = "#2b6cb0",
+                               "Theta" = "#d97706", "Prophet" = "#7c3aed",
+                               "Combo" = "#0f766e"), name = "Model") +
+  labs(
+    title    = "Out-of-Sample RMSE (Box-Cox Scale) — Dynamic Windows Across Horizons",
+    subtitle = sprintf("Red dashed line = Naive RW benchmark | Fixed-origin 'full' omitted for scale (RMSE = %.1f–%.1f; see table)",
+                       full_rng[1], full_rng[2]),
+    x = NULL, y = "RMSE (Box-Cox scale)"
+  ) +
+  theme_minimal(base_size = 10) +
+  theme(
+    plot.title = element_text(face = "bold", colour = "#1E2D40"),
+    plot.subtitle = element_text(colour = "#4a5568", size = 9),
+    axis.text.x = element_text(angle = 25, hjust = 1),
+    legend.position = "bottom",
+    panel.grid.minor = element_blank(),
+    strip.text = element_text(face = "bold", colour = "#1E2D40", size = 10)
+  )
+
+ggsave(file.path(OUT, "plot_rmse_model_window_horizons.png"), p_comp, width = 10.5, height = 4.6, dpi = 300)
+p_comp
+
+# 2. Forecast errors over time for the winning model at each horizon
+err_best_df <- fc_all %>%
+  inner_join(best_by_h %>% select(h, model, window, RMSE_bc, ME_bc), by = c("h", "model", "window")) %>%
+  mutate(
+    err_bc = actual_bc - pred_bc,
+    panel  = factor(sprintf("h = %d: %s (%s)  |  RMSE = %.2f, Bias = %+.2f",
+                            h, model, window, RMSE_bc, ME_bc),
+                    levels = sprintf("h = %d: %s (%s)  |  RMSE = %.2f, Bias = %+.2f",
+                                     best_by_h$h, best_by_h$model, best_by_h$window,
+                                     best_by_h$RMSE_bc, best_by_h$ME_bc))
+  )
+
+p_err <- ggplot(err_best_df, aes(x = target_date, y = err_bc)) +
+  geom_hline(yintercept = 0, colour = "#64748b", linetype = "dashed", linewidth = 0.5) +
+  geom_col(fill = "#1E2D40", alpha = 0.72, width = 5) +
+  facet_wrap(~ panel, ncol = 1, scales = "free_y") +
+  scale_x_date(date_breaks = "2 months", date_labels = "%b %Y") +
+  labs(
+    title    = "Forecast Errors Over Time (Actual − Predicted, Box-Cox Scale) for Best Model per Horizon",
+    subtitle = "Positive bars = under-prediction (actual > forecast); negative bars = over-prediction",
+    x = NULL, y = "Forecast error"
+  ) +
+  theme_minimal(base_size = 10) +
+  theme(
+    plot.title = element_text(face = "bold", colour = "#1E2D40"),
+    plot.subtitle = element_text(colour = "#4a5568", size = 9),
+    plot.margin = margin(8, 22, 8, 8),
+    panel.grid.minor = element_blank(),
+    strip.text = element_text(face = "bold", colour = "#1E2D40", size = 9.5)
+  )
+
+ggsave(file.path(OUT, "plot_errors_best_by_horizon.png"), p_err, width = 9.5, height = 6.2, dpi = 300)
+p_err
+```

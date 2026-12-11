@@ -1,0 +1,450 @@
+---
+title: "03 — COVID-19 Weekly Cases (US): Structural Breaks & Stationarity"
+output:
+  html_notebook:
+    toc: true
+    toc_float: true
+    theme: flatly
+---
+
+Order of the steps (and why):
+
+1. **Identify break type** on the raw weekly counts (mean, trend, variance).
+2. **Variance shift -> transformation first** (Box–Cox / `log1p`). Unit-root tests assume a constant variance, so this has to come before Step 3.
+3. **Stationarity tests** on the (transformed) series: ADF (trend & drift), PP, KPSS (level & trend), and Zivot–Andrews (unit-root test allowing one break).
+4. **Deterministic vs. stochastic**: classify using the decision table below.
+5. **Make stationary**: deterministic -> piecewise linear detrending with break dates; stochastic -> difference as many times as needed (max 2).
+6. **Final check**: re-run tests and break diagnostics on the final series and save outputs to `output/covid_stationarity/`.
+
+---
+
+## Setup: Packages & Parameters
+
+```{r setup, message=FALSE, warning=FALSE}
+suppressPackageStartupMessages({
+  library(forecast)     # BoxCox.lambda, BoxCox, ndiffs
+  library(strucchange)  # breakpoints, Fstats, efp, sctest
+  library(tseries)      # kpss.test, pp.test
+  library(urca)         # ur.df, ur.za
+  library(ggplot2)
+  library(scales)       # clean axis labels
+})
+options(width = 150)
+
+OUT   <- file.path("output", "covid_stationarity")
+dir.create(OUT, recursive = TRUE, showWarnings = FALSE)
+
+ALPHA <- 0.05   # significance level used in every decision
+TRIM  <- 0.15   # Bai-Perron: each regime at least 15% of the sample
+MAX_D <- 2      # never difference more than twice
+```
+
+---
+
+## Step 0: Load Data (Weekly US New Cases, Mar 2020 – Dec 2023)
+
+Raw **counts** are used here (no log yet); whether a log / Box–Cox transform is needed is decided in Step 2. On first run, the filtered US daily counts are cached to `data/covid.csv` so subsequent cell runs don't re-download the full OWID CSV.
+
+```{r load-data}
+COVID_FILE <- file.path("data", "covid.csv")  # local cache (date, cases)
+OWID_URL   <- "https://catalog.ourworldindata.org/garden/covid/latest/compact/compact.csv"
+
+if (file.exists(COVID_FILE)) {
+  raw <- read.csv(COVID_FILE, stringsAsFactors = FALSE)
+  d <- data.frame(date = as.Date(raw[[1]]), cases = as.numeric(raw[[2]]))
+} else {
+  w <- read.csv(OWID_URL, stringsAsFactors = FALSE)
+  w <- w[!is.na(w$country) & w$country == "United States", ]
+  d <- data.frame(date = as.Date(w$date), cases = as.numeric(w$new_cases))
+  dir.create(dirname(COVID_FILE), recursive = TRUE, showWarnings = FALSE)
+  write.csv(d, COVID_FILE, row.names = FALSE)
+}
+
+d <- d[!is.na(d$date) & d$date >= as.Date("2020-03-01") & d$date <= as.Date("2023-12-31"), ]
+d$cases[is.na(d$cases)] <- 0
+
+wk  <- as.Date(cut(d$date, "week"))  # weeks start on Monday
+cnt <- table(wk)
+d   <- aggregate(cases ~ wk, data = data.frame(wk, cases = d$cases), sum)
+names(d) <- c("date", "cases")
+if (any(cnt > 1)) d <- d[cnt[as.character(d$date)] == 7, ]  # drop partial weeks
+
+y_raw <- d$cases
+dates <- d$date
+n     <- length(y_raw)
+
+cat(sprintf("Weekly US COVID cases: %d weeks, %s to %s\n", n, min(dates), max(dates)))
+cat(sprintf("Zero-count weeks: %d (all after %s)\n",
+            sum(y_raw == 0),
+            if (any(y_raw == 0)) format(min(dates[y_raw == 0]) - 7) else "none"))
+summary(y_raw)
+head(d)
+```
+
+---
+
+## Time Plot First (Exploratory Visual Inspection)
+
+Before running any formal break or unit-root test, inspect the raw weekly time series to spot regime shifts, variance changes, outliers, and reporting artifacts.
+
+```{r time-plot-first, fig.width=9.5, fig.height=4.4}
+p_time <- ggplot(d, aes(x = date, y = cases / 1e6)) +
+  annotate("rect",
+           xmin = as.Date("2023-05-15"), xmax = max(dates),
+           ymin = -Inf, ymax = Inf, fill = "#d43c3d", alpha = 0.08) +
+  geom_line(colour = "#1E2D40", linewidth = 0.65) +
+  geom_vline(xintercept = as.Date("2023-05-15"),
+             colour = "#d43c3d", linetype = "dashed", linewidth = 0.55) +
+  annotate("text", x = as.Date("2021-01-04"), y = 1.95,
+           label = "Winter 2020-21\n(1.67M)", size = 3, colour = "#1E2D40", fontface = "bold") +
+  annotate("text", x = as.Date("2021-08-30"), y = 1.48,
+           label = "Delta\n(1.14M)", size = 3, colour = "#1E2D40", fontface = "bold") +
+  annotate("text", x = as.Date("2022-04-20"), y = 5.45,
+           label = "Omicron BA.1 peak\n5.65M (2022-01-10)", size = 3,
+           colour = "#1E2D40", fontface = "bold", hjust = 0) +
+  annotate("text", x = as.Date("2023-09-05"), y = 3.4,
+           label = "Reporting halted\n(May 2023:\n33 zero weeks)", size = 2.9,
+           colour = "#b32425", fontface = "bold") +
+  scale_x_date(date_breaks = "6 months", date_labels = "%b\n%Y") +
+  scale_y_continuous(labels = label_number(suffix = "M", accuracy = 0.1),
+                     expand = expansion(mult = c(0.02, 0.08))) +
+  labs(
+    title    = "Weekly New COVID-19 Cases in the United States (Mar 2020 – Dec 2023)",
+    subtitle = sprintf("n = %d full Monday-start weeks | OWID compact dataset | Peak = 5.65M (2022-01-10)", n),
+    x        = NULL,
+    y        = "Weekly new cases (millions)"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    plot.title       = element_text(face = "bold", colour = "#1E2D40"),
+    plot.subtitle    = element_text(colour = "#4a5568", size = 9.5),
+    panel.grid.minor = element_blank()
+  )
+
+ggsave(file.path(OUT, "0_time_plot.png"), p_time, width = 9.5, height = 4.4, dpi = 300)
+p_time
+```
+
+---
+
+## Helper Functions
+
+```{r helpers}
+# Bai-Perron for one specification: number of breaks by BIC, sup-F test,
+# OLS-CUSUM test, break dates with 95% confidence intervals.
+bp_one <- function(formula, data, dates, label, offset = 0) {
+  bp   <- breakpoints(formula, data = data, h = TRIM)
+  supf <- sctest(Fstats(formula, data = data, from = TRIM))
+  cus  <- sctest(efp(formula, data = data, type = "OLS-CUSUM"))
+  k    <- bp$breakpoints
+  if (all(is.na(k))) k <- integer(0)
+
+  ci_str <- "-"
+  if (length(k)) {
+    ci <- tryCatch(confint(bp, breaks = length(k))$confint, error = function(e) NULL)
+    if (!is.null(ci)) {
+      lo <- pmax(1L, pmin(length(dates), as.integer(ci[, 1] + offset)))
+      hi <- pmax(1L, pmin(length(dates), as.integer(ci[, 3] + offset)))
+      ci_str <- paste(sprintf("[%s, %s]", format(dates[lo]), format(dates[hi])),
+                      collapse = "; ")
+    }
+  }
+
+  data.frame(
+    spec        = label,
+    supF        = round(unname(supf$statistic), 2),
+    supF_p      = signif(supf$p.value, 3),
+    CUSUM_p     = signif(cus$p.value, 3),
+    n_breaks    = length(k),
+    break_dates = if (length(k)) paste(format(dates[k + offset]), collapse = ", ") else "-",
+    ci_95       = ci_str,
+    stringsAsFactors = FALSE
+  )
+}
+
+# Break type identification: mean, trend and variance breaks.
+#   mean     : y = mu_j                 (level shifts)
+#   trend    : y = a_j + b_j * t        (slope / level shifts in a trend)
+#   variance : breaks in squared residuals of the best trend-with-breaks model
+identify_breaks <- function(y, dates) {
+  n  <- length(y)
+  df <- data.frame(y = y, t = seq_len(n))
+  m  <- bp_one(y ~ 1, df, dates, "mean")
+  tr <- bp_one(y ~ t, df, dates, "trend")
+  bpt <- breakpoints(y ~ t, data = df, h = TRIM)
+  res <- residuals(bpt, breaks = max(0, length(na.omit(bpt$breakpoints))))
+  v  <- bp_one(e2 ~ 1, data.frame(e2 = res^2), dates, "variance")
+  rbind(m, tr, v)
+}
+
+# Unit-root / stationarity battery:
+#   ADF (urca::ur.df)      H0: unit root.   lags chosen by AIC (max 8)
+#   PP  (tseries::pp.test) H0: unit root.   robust to autocorrelation
+#   KPSS (tseries)         H0: stationary.  level and trend versions
+#   Zivot-Andrews (urca)   H0: unit root, H1: stationary with ONE break (both)
+ur_battery <- function(y, y_dates, label) {
+  adf_t <- ur.df(y, type = "trend", lags = 8, selectlags = "AIC")
+  adf_d <- ur.df(y, type = "drift", lags = 8, selectlags = "AIC")
+  pp    <- suppressWarnings(pp.test(y))
+  kl    <- suppressWarnings(kpss.test(y, null = "Level"))
+  kt    <- suppressWarnings(kpss.test(y, null = "Trend"))
+  za    <- ur.za(y, model = "both", lag = 4)
+
+  data.frame(
+    series           = label,
+    ADF_trend_stat   = round(adf_t@teststat[1], 3),
+    ADF_trend_cv5    = adf_t@cval[1, 2],
+    ADF_trend_reject = adf_t@teststat[1] < adf_t@cval[1, 2],
+    ADF_drift_stat   = round(adf_d@teststat[1], 3),
+    ADF_drift_cv5    = adf_d@cval[1, 2],
+    ADF_drift_reject = adf_d@teststat[1] < adf_d@cval[1, 2],
+    PP_p             = signif(pp$p.value, 3),
+    KPSS_level_p     = signif(kl$p.value, 3),
+    KPSS_trend_p     = signif(kt$p.value, 3),
+    ZA_stat          = round(za@teststat, 3),
+    ZA_cv5           = za@cval[2],
+    ZA_reject        = za@teststat < za@cval[2],
+    ZA_break_date    = format(y_dates[za@bpoint]),
+    stringsAsFactors = FALSE
+  )
+}
+
+# Decision table (checked in this order):
+#   1. >= 2 of 3 tests say stationary               -> STATIONARY (no action)
+#      (ADF(drift) rejects, PP rejects, KPSS(level) does not reject)
+#   2. ADF(trend) rejects & KPSS(trend) not rejected -> DETERMINISTIC
+#   3. ADF(trend) not rejected & ZA rejects         -> DETERMINISTIC (broken trend)
+#   4. ADF and ZA not rejected & KPSS rejects       -> STOCHASTIC
+#   5. Fallback: ZA rejects -> deterministic, else stochastic
+votes_stationary <- function(u) {
+  sum(u$ADF_drift_reject, u$PP_p < ALPHA, u$KPSS_level_p > ALPHA)
+}
+
+decide <- function(u) {
+  if (votes_stationary(u) >= 2)                                       return("stationary")
+  if (u$ADF_trend_reject && u$KPSS_trend_p > ALPHA)                   return("deterministic")
+  if (!u$ADF_trend_reject && u$ZA_reject)                             return("deterministic (broken trend)")
+  if (!u$ADF_trend_reject && !u$ZA_reject && u$KPSS_level_p <= ALPHA) return("stochastic")
+  if (u$ZA_reject)                                                    return("deterministic (broken trend)")
+  "stochastic"
+}
+
+# Detrending with breaks: regress y on a constant, a trend, and a level-shift
+# and slope-shift dummy at every break date (piecewise linear trend).
+detrend_with_breaks <- function(y, break_idx) {
+  t <- seq_along(y)
+  X <- data.frame(t = t)
+  for (b in break_idx) {
+    X[[paste0("DU_", b)]] <- as.numeric(t > b)   # level shift starting at b + 1
+    X[[paste0("DT_", b)]] <- pmax(t - b, 0)      # slope shift starting at b + 1
+  }
+  fit <- lm(y ~ ., data = cbind(y = y, X))
+  list(resid = as.numeric(residuals(fit)), fitted = as.numeric(fitted(fit)), fit = fit)
+}
+
+line_plot <- function(x, y, title, file, vlines = NULL, ylab = NULL, subtitle = NULL) {
+  p <- ggplot(data.frame(x = x, y = y), aes(x, y)) +
+    geom_line(colour = "#1E2D40", linewidth = 0.6) +
+    scale_x_date(date_breaks = "6 months", date_labels = "%b\n%Y") +
+    labs(title = title, subtitle = subtitle, x = NULL, y = ylab) +
+    theme_minimal(base_size = 11) +
+    theme(
+      plot.title       = element_text(face = "bold", colour = "#1E2D40"),
+      plot.subtitle    = element_text(colour = "#4a5568", size = 9.5),
+      panel.grid.minor = element_blank()
+    )
+  if (length(vlines)) {
+    p <- p + geom_vline(xintercept = vlines, colour = "#d43c3d", linetype = "dashed", linewidth = 0.5)
+  }
+  ggsave(file, p, width = 9.5, height = 4.0, dpi = 300)
+  p
+}
+```
+
+---
+
+## Step 1: Identify Break Type on Raw Weekly Counts
+
+```{r step1-breaks-raw, fig.width=9, fig.height=4}
+cat("=== STEP 1: break type on the raw counts ===\n")
+br1 <- identify_breaks(y_raw, dates)
+print(br1, row.names = FALSE)
+write.csv(br1, file.path(OUT, "1_break_type_raw.csv"), row.names = FALSE)
+
+sig             <- br1$spec[br1$supF_p < ALPHA & br1$n_breaks > 0]
+has_var_break   <- "variance" %in% sig
+has_level_break <- any(c("mean", "trend") %in% sig)
+
+cat("Significant break types (sup-F p <", ALPHA, "):",
+    if (length(sig)) paste(sig, collapse = ", ") else "none", "\n")
+
+line_plot(dates, y_raw, "1. Raw weekly COVID cases", file.path(OUT, "1_raw.png"))
+```
+
+---
+
+## Step 2: Variance Shift -> Transformation
+
+Box–Cox $\lambda$ via Guerrero's method (`forecast::BoxCox.lambda`) on `cases + 1`. If $|\lambda| < 0.1$, use `log1p(cases)` for interpretability.
+
+```{r step2-variance-transform, fig.width=9, fig.height=4}
+cat("=== STEP 2: variance ===\n")
+if (has_var_break) {
+  lambda <- BoxCox.lambda(y_raw + 1, method = "guerrero")
+  if (abs(lambda) < 0.1) {
+    y <- log1p(y_raw)
+    transform_used <- sprintf("log(1 + cases)  (Box-Cox lambda = %.3f, close to 0)", lambda)
+  } else {
+    y <- BoxCox(y_raw + 1, lambda)
+    transform_used <- sprintf("Box-Cox, lambda = %.3f, on cases + 1", lambda)
+  }
+  cat("Variance break found -> transformation:", transform_used, "\n")
+
+  br2 <- identify_breaks(y, dates)
+  cat("Break tests after the transformation (variance row should weaken):\n")
+  print(br2, row.names = FALSE)
+  write.csv(br2, file.path(OUT, "2_break_type_after_transform.csv"), row.names = FALSE)
+} else {
+  y <- y_raw
+  transform_used <- "none (no variance break)"
+  br2 <- br1
+  cat("No variance break -> no transformation\n")
+}
+
+bp_tr2 <- br2$break_dates[br2$spec == "trend"]
+vlines_tr2 <- if (length(bp_tr2) && bp_tr2 != "-") as.Date(strsplit(bp_tr2, ", ")[[1]]) else NULL
+line_plot(dates, y, paste("2. After transformation:", transform_used),
+          file.path(OUT, "2_transformed.png"),
+          vlines = vlines_tr2,
+          ylab = "Transformed cases",
+          subtitle = "Dashed red lines: Bai-Perron trend break dates on transformed series")
+```
+
+---
+
+## Step 3: Unit-Root & Stationarity Tests
+
+```{r step3-unit-root-tests}
+cat("=== STEP 3: unit-root and stationarity tests ===\n")
+ur_level <- ur_battery(y, dates, "level")
+print(t(ur_level), quote = FALSE)
+```
+
+---
+
+## Step 4: Deterministic vs. Stochastic?
+
+```{r step4-decision}
+cat("=== STEP 4: deterministic or stochastic? ===\n")
+verdict <- decide(ur_level)
+cat("Stationary votes (out of 3):", votes_stationary(ur_level), "\n")
+cat("Verdict:", verdict, "\n")
+
+# Break dates of the level/trend breaks (on the transformed series), used if detrending
+bpt          <- breakpoints(y ~ t, data = data.frame(y = y, t = seq_len(n)), h = TRIM)
+trend_breaks <- na.omit(bpt$breakpoints)
+if (!length(trend_breaks) && ur_level$ZA_reject) {
+  trend_breaks <- match(as.Date(ur_level$ZA_break_date), dates)  # fallback to ZA's break
+}
+cat("Candidate trend break dates:",
+    if (length(trend_breaks)) paste(format(dates[trend_breaks]), collapse = ", ") else "none", "\n")
+```
+
+---
+
+## Step 5: Make the Series Stationary (Detrend or Difference)
+
+```{r step5-stationarize, fig.width=9, fig.height=4}
+cat("=== STEP 5: make it stationary ===\n")
+steps       <- data.frame(step = "level", action = transform_used, stringsAsFactors = FALSE)
+ur_all      <- ur_level
+y_final     <- y
+d_final     <- dates
+final_label <- "level"
+
+if (verdict == "stationary") {
+  cat("Already stationary -> nothing to remove\n")
+  steps <- rbind(steps, data.frame(step = "final", action = "no detrending / differencing"))
+
+} else if (grepl("deterministic", verdict)) {
+  dt          <- detrend_with_breaks(y, trend_breaks)
+  y_final     <- dt$resid
+  final_label <- "detrended"
+
+  cat(sprintf("Detrended with a piecewise linear trend, breaks at: %s\n",
+              if (length(trend_breaks)) paste(format(dates[trend_breaks]), collapse = ", ") else "none"))
+  print(summary(dt$fit)$coefficients[, c(1, 4)], digits = 3)
+
+  ur_all <- rbind(ur_all, ur_battery(y_final, d_final, "detrended"))
+  steps  <- rbind(steps, data.frame(step = "final", action = "detrended with breaks"))
+
+  p <- ggplot(data.frame(date = dates, y = y, trend = dt$fitted), aes(date)) +
+    geom_line(aes(y = y), colour = "#1E2D40") +
+    geom_line(aes(y = trend), colour = "#d43c3d", linewidth = 0.8) +
+    labs(title = "5. Piecewise linear trend removed (red)", x = NULL, y = NULL) +
+    theme_minimal()
+  if (length(trend_breaks)) {
+    p <- p + geom_vline(xintercept = dates[trend_breaks], linetype = 2, colour = "#d43c3d")
+  }
+  ggsave(file.path(OUT, "5_trend_fit.png"), p, width = 9, height = 4, dpi = 150)
+  print(p)
+
+} else {
+  # Stochastic: difference until tests say stationary (max MAX_D times)
+  z <- y
+  k <- 0
+  repeat {
+    k <- k + 1
+    z <- diff(z)
+    z_dates <- tail(dates, -k)
+    u <- ur_battery(z, z_dates, paste0("diff", k))
+    ur_all <- rbind(ur_all, u)
+    ok <- decide(u) == "stationary"
+    cat(sprintf("After %d difference(s): %s\n", k, if (ok) "stationary" else "still not stationary"))
+    if (ok || k >= MAX_D) break
+  }
+  cat("forecast::ndiffs() suggests", ndiffs(y), "difference(s) - for comparison\n")
+
+  y_final     <- z
+  d_final     <- tail(dates, -k)
+  final_label <- paste0("diff", k)
+  steps       <- rbind(steps, data.frame(step = "final", action = paste("differenced", k, "time(s)")))
+}
+```
+
+---
+
+## Step 6: Check the Final Series & Save Outputs
+
+```{r step6-final-check, fig.width=9, fig.height=4}
+cat("=== STEP 6: final series ===\n")
+cat("All unit-root results (one row per version of the series):\n")
+print(ur_all, row.names = FALSE)
+write.csv(ur_all, file.path(OUT, "3_unit_root_tests.csv"), row.names = FALSE)
+
+br_final <- identify_breaks(y_final, d_final)
+cat("\nBreaks left in the final series:\n")
+print(br_final, row.names = FALSE)
+write.csv(br_final, file.path(OUT, "6_breaks_final_series.csv"), row.names = FALSE)
+
+write.csv(data.frame(date = d_final, value = y_final),
+          file.path(OUT, "covid_stationary_series.csv"), row.names = FALSE)
+
+summary_tab <- data.frame(
+  item   = c("break types found (raw)", "transformation", "stationarity verdict",
+             "action", "final series"),
+  result = c(if (length(sig)) paste(sig, collapse = ", ") else "none",
+             transform_used, verdict, tail(steps$action, 1), final_label)
+)
+cat("\n=== SUMMARY ===\n")
+print(summary_tab, row.names = FALSE)
+write.csv(summary_tab, file.path(OUT, "0_summary.csv"), row.names = FALSE)
+
+bp_m6 <- br_final$break_dates[br_final$spec == "mean"]
+vlines_m6 <- if (length(bp_m6) && bp_m6 != "-") as.Date(strsplit(bp_m6, ", ")[[1]]) else NULL
+line_plot(d_final, y_final, paste("6. Final series:", final_label),
+          file.path(OUT, "6_final_series.png"),
+          vlines = vlines_m6,
+          ylab = "First difference (Box-Cox scale)",
+          subtitle = "Dashed red line: sole remaining Bai-Perron mean break (2022-01-10, Omicron peak)")
+```

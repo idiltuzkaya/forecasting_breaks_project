@@ -1,0 +1,2 @@
+"series","lambda","ADF_trend_stat","ADF_trend_cv5","ADF_drift_stat","ADF_drift_cv5","PP_p","KPSS_level_p","KPSS_trend_p","ZA_stat","ZA_cv5","ZA_break_date","votes_stationary"
+"clean_boxcox",0.1983,-4.438,-3.43,-4.402,-2.88,0.0404,0.1,0.01,-4.507,-5.08,"2021-11-22",3

@@ -1,0 +1,6 @@
+"item","result"
+"break types found (raw)","mean, trend, variance"
+"transformation","Box-Cox, lambda = 0.288, on cases + 1"
+"stationarity verdict","stochastic"
+"action","differenced 1 time(s)"
+"final series","diff1"

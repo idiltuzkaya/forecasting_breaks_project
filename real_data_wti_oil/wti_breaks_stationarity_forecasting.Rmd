@@ -1,0 +1,822 @@
+---
+title: "WTI Crude Oil Weekly Prices (2018–2024): Time Plot, Structural Breaks, Stationarity & Multi-Horizon Forecasting"
+output:
+  html_notebook:
+    toc: true
+    toc_float: true
+    theme: flatly
+---
+
+Complete empirical pipeline for **Weekly WTI Crude Oil Spot Prices (FRED: `WCOILWTICO`, USD/barrel, 2018–2024)**:
+
+1. **Time Plot First** — visual inspection of regimes, crashes, spikes, and data quality (0 `NA`s, 0 zeros/negatives).
+2. **Structural Break Identification & Transformation** — Bai–Perron, sup-$F$, and OLS-CUSUM across mean, trend, and variance, followed by variance-stabilizing log transformation (`log(price)` vs. Guerrero Box–Cox check).
+3. **Unit-Root & Stationarity Diagnostics** — ADF (trend & drift), PP, KPSS (level & trend), and Zivot–Andrews -> deterministic vs. stochastic verdict -> differencing check (`diff(log(price))` = weekly log-returns).
+4. **Multi-Horizon Forecasting ($h = 1, 4, 8$ weeks)** — **ARIMA, ETS, Theta, Prophet, Equal-Weight Combo (all 4), and Naive (RW)** across **5 windows** (`full`, `recursive`, `rolling_26`, `rolling_52`, `rolling_104`).
+5. **Metrics, Best Model per Horizon & Error Analysis** — RMSE, MAE, MASE, Bias, MAPE, sMAPE (on both log-price and USD/barrel scales), Diebold–Mariano tests, per-horizon plots, and Chapter 4 simulation-rule check.
+
+---
+
+## Cell 1: Setup, Packages & Parameters
+
+```{r setup, message=FALSE, warning=FALSE}
+suppressPackageStartupMessages({
+  library(forecast)     # BoxCox.lambda, auto.arima, ets, thetaf, dm.test
+  library(prophet)      # prophet piecewise-linear changepoint trend model
+  library(strucchange)  # breakpoints, Fstats, efp, sctest
+  library(tseries)      # kpss.test, pp.test
+  library(urca)         # ur.df, ur.za
+  library(dplyr)
+  library(tidyr)
+  library(ggplot2)
+  library(scales)
+})
+options(width = 150)
+
+OUT <- "output"
+dir.create(OUT, recursive = TRUE, showWarnings = FALSE)
+
+START_DATE <- as.Date("2018-01-01")
+END_DATE   <- as.Date("2024-12-31")
+TRAIN_END  <- 209L        # 4 full years (2018–2021); test = 156 weeks (2022–2024, spans Ukraine shock + 2023 shift)
+H_VEC      <- c(1L, 4L, 8L)
+ALPHA      <- 0.05
+TRIM       <- 0.15
+
+STRATEGIES <- list(
+  full        = list(type = "full",      window = NA_integer_),
+  recursive   = list(type = "recursive", window = NA_integer_),
+  rolling_26  = list(type = "rolling",   window = 26L),
+  rolling_52  = list(type = "rolling",   window = 52L),
+  rolling_104 = list(type = "rolling",   window = 104L)
+)
+```
+
+---
+
+## Cell 2: Load Data & Time Plot First
+
+```{r load-and-time-plot, fig.width=9.5, fig.height=4.4}
+WTI_FILE <- file.path("data", "wti_weekly_fred.csv")
+FRED_URL <- "https://fred.stlouisfed.org/graph/fredgraph.csv?id=WCOILWTICO"
+
+if (!file.exists(WTI_FILE)) {
+  dir.create(dirname(WTI_FILE), recursive = TRUE, showWarnings = FALSE)
+  download.file(FRED_URL, WTI_FILE, quiet = TRUE)
+}
+
+raw <- read.csv(WTI_FILE, stringsAsFactors = FALSE)
+d <- data.frame(
+  date  = as.Date(raw[[1]]),
+  price = suppressWarnings(as.numeric(raw[[2]]))
+)
+d <- d[!is.na(d$date) & d$date >= START_DATE & d$date <= END_DATE, ]
+d <- d[order(d$date), ]
+rownames(d) <- NULL
+
+stopifnot(sum(is.na(d$price)) == 0, all(d$price > 0))  # verify clean, strictly positive series
+
+y_raw <- d$price
+dates <- d$date
+n     <- length(y_raw)
+
+cat(sprintf("Weekly WTI Crude Oil (FRED WCOILWTICO): n = %d weeks (%s to %s)\n",
+            n, format(min(dates)), format(max(dates))))
+cat(sprintf("NAs: %d | <= 0: %d | Min = $%.2f (%s) | Median = $%.2f | Max = $%.2f (%s)\n",
+            sum(is.na(y_raw)), sum(y_raw <= 0),
+            min(y_raw), format(dates[which.min(y_raw)]),
+            median(y_raw),
+            max(y_raw), format(dates[which.max(y_raw)])))
+cat(sprintf("Train/Test split: train = 1..%d (%s to %s) | test = %d..%d (%d weeks, %s to %s)\n",
+            TRAIN_END, format(dates[1]), format(dates[TRAIN_END]),
+            TRAIN_END + 1, n, n - TRAIN_END, format(dates[TRAIN_END + 1]), format(dates[n])))
+summary(y_raw)
+
+p_time <- ggplot(d, aes(x = date, y = price)) +
+  annotate("rect", xmin = dates[TRAIN_END], xmax = max(dates),
+           ymin = -Inf, ymax = Inf, fill = "#1E2D40", alpha = 0.06) +
+  geom_line(colour = "#1E2D40", linewidth = 0.65) +
+  geom_vline(xintercept = dates[TRAIN_END], colour = "#2b6cb0", linetype = "dashed", linewidth = 0.6) +
+  annotate("text", x = as.Date("2020-04-24") + 55, y = 10, hjust = 0, size = 3.0,
+           fontface = "bold", colour = "#b32425",
+           label = "COVID-19 crash\n$3.32/bbl (2020-04-24)") +
+  annotate("text", x = as.Date("2022-06-10") + 45, y = 117, hjust = 0, size = 3.0,
+           fontface = "bold", colour = "#1E2D40",
+           label = "Russia–Ukraine surge\n$120.43/bbl (2022-06-10)") +
+  annotate("text", x = dates[TRAIN_END] + 35, y = 26, hjust = 0, size = 2.9,
+           fontface = "bold", colour = "#2b6cb0",
+           label = sprintf("Evaluation window\n(%d weeks: 2022–2024)", n - TRAIN_END)) +
+  scale_x_date(date_breaks = "1 year", date_labels = "%Y") +
+  scale_y_continuous(labels = label_dollar(accuracy = 1),
+                     expand = expansion(mult = c(0.04, 0.08))) +
+  labs(
+    title    = "Weekly WTI Crude Oil Spot Price (2018 – 2024)",
+    subtitle = sprintf("FRED: WCOILWTICO | n = %d weekly obs (0 NAs, strictly positive) | Blue dashed: Train/Test split (%s)",
+                       n, format(dates[TRAIN_END])),
+    x = NULL, y = "WTI Spot Price (USD / barrel)"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(plot.title = element_text(face = "bold", colour = "#1E2D40"),
+        plot.subtitle = element_text(colour = "#4a5568", size = 9.5),
+        panel.grid.minor = element_blank())
+
+ggsave(file.path(OUT, "0_time_plot_raw.png"), p_time, width = 9.5, height = 4.4, dpi = 300)
+p_time
+```
+
+---
+
+## Cell 3: Step 1 & Step 2 — Structural Break Types & Log Transformation
+
+We run Bai–Perron (BIC, 15% trimming), sup-$F$, and OLS-CUSUM for **mean, trend, and variance breaks** on raw USD/bbl prices, check Guerrero's Box–Cox $\lambda$, and apply **`log(price)`** (standard variance-stabilizing & positivity-preserving transformation for commodity prices whose first difference equals weekly log-returns).
+
+```{r breaks-and-transform, fig.width=9.5, fig.height=4.0}
+bp_one <- function(formula, data, dates_vec, label) {
+  bp   <- breakpoints(formula, data = data, h = TRIM)
+  supf <- sctest(Fstats(formula, data = data, from = TRIM))
+  cus  <- sctest(efp(formula, data = data, type = "OLS-CUSUM"))
+  k    <- bp$breakpoints
+  if (all(is.na(k))) k <- integer(0)
+
+  ci_str <- "-"
+  if (length(k)) {
+    ci <- tryCatch(confint(bp, breaks = length(k))$confint, error = function(e) NULL)
+    if (!is.null(ci)) {
+      lo <- pmax(1L, pmin(length(dates_vec), as.integer(ci[, 1])))
+      hi <- pmax(1L, pmin(length(dates_vec), as.integer(ci[, 3])))
+      ci_str <- paste(sprintf("[%s, %s]", format(dates_vec[lo]), format(dates_vec[hi])), collapse = "; ")
+    }
+  }
+  data.frame(
+    spec = label, supF = round(unname(supf$statistic), 2),
+    supF_p = signif(supf$p.value, 3), CUSUM_p = signif(cus$p.value, 3),
+    n_breaks = length(k),
+    break_dates = if (length(k)) paste(format(dates_vec[k]), collapse = ", ") else "-",
+    ci_95 = ci_str, stringsAsFactors = FALSE
+  )
+}
+
+identify_breaks <- function(y, dates_vec) {
+  df  <- data.frame(y = y, t = seq_along(y))
+  m   <- bp_one(y ~ 1, df, dates_vec, "mean")
+  tr  <- bp_one(y ~ t, df, dates_vec, "trend")
+  bpt <- breakpoints(y ~ t, data = df, h = TRIM)
+  res <- residuals(bpt, breaks = max(0, length(na.omit(bpt$breakpoints))))
+  v   <- bp_one(e2 ~ 1, data.frame(e2 = res^2), dates_vec, "variance")
+  rbind(m, tr, v)
+}
+
+cat("=== STEP 1: Structural breaks on raw WTI prices (USD/bbl) ===\n")
+br_raw <- identify_breaks(y_raw, dates)
+print(br_raw, row.names = FALSE)
+write.csv(br_raw, file.path(OUT, "1_breaks_raw.csv"), row.names = FALSE)
+
+# Box-Cox diagnostic vs natural log
+lam_g_train <- BoxCox.lambda(y_raw[1:TRAIN_END], method = "guerrero")
+lam_g_all   <- BoxCox.lambda(y_raw, method = "guerrero")
+cat(sprintf("\nGuerrero Box-Cox lambda: train = %.3f | full = %.3f\n", lam_g_train, lam_g_all))
+cat("Note: April 2020 downward outlier ($3.32) pulls Guerrero lambda > 1 (which would amplify upper-tail\n",
+    "variance and allow negative price forecasts). Standard natural log(price) stabilizes multiplicative\n",
+    "commodity volatility, guarantees strictly positive exp() forecasts, and gives log-return differences.\n", sep = "")
+
+y_log <- log(y_raw)
+cat("\n=== STEP 2: Structural breaks on log(WTI price) ===\n")
+br_log <- identify_breaks(y_log, dates)
+print(br_log, row.names = FALSE)
+write.csv(br_log, file.path(OUT, "2_breaks_log.csv"), row.names = FALSE)
+
+bpt_log <- breakpoints(y ~ t, data = data.frame(y = y_log, t = seq_len(n)), h = TRIM)
+br_log_idx <- na.omit(bpt_log$breakpoints)
+
+p_log <- ggplot(data.frame(date = dates, y = y_log), aes(date, y)) +
+  annotate("rect", xmin = dates[TRAIN_END], xmax = max(dates),
+           ymin = -Inf, ymax = Inf, fill = "#1E2D40", alpha = 0.06) +
+  geom_line(colour = "#1E2D40", linewidth = 0.65) +
+  geom_vline(xintercept = dates[br_log_idx], colour = "#d43c3d", linetype = "dashed", linewidth = 0.5) +
+  geom_vline(xintercept = dates[TRAIN_END], colour = "#2b6cb0", linetype = "solid", linewidth = 0.65) +
+  scale_x_date(date_breaks = "1 year", date_labels = "%Y") +
+  labs(
+    title    = "Log-Transformed Weekly WTI Price: log(USD/bbl)",
+    subtitle = sprintf("Red dashed: Bai-Perron trend breaks (%s) | Blue solid: Train/Test split",
+                       paste(format(dates[br_log_idx]), collapse = ", ")),
+    x = NULL, y = "log(WTI price)"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(plot.title = element_text(face = "bold", colour = "#1E2D40"),
+        plot.subtitle = element_text(colour = "#4a5568", size = 9.2),
+        panel.grid.minor = element_blank())
+
+ggsave(file.path(OUT, "1_log_wti_breaks.png"), p_log, width = 9.5, height = 4.0, dpi = 300)
+p_log
+```
+
+---
+
+## Cell 4: Steps 3–5 — Unit-Root & Stationarity Tests (Deterministic vs. Stochastic)
+
+```{r unit-root-stationarity, fig.width=9.5, fig.height=3.8}
+ur_battery <- function(y, y_dates, label) {
+  adf_t <- ur.df(y, type = "trend", lags = 8, selectlags = "AIC")
+  adf_d <- ur.df(y, type = "drift", lags = 8, selectlags = "AIC")
+  pp    <- suppressWarnings(pp.test(y))
+  kl    <- suppressWarnings(kpss.test(y, null = "Level"))
+  kt    <- suppressWarnings(kpss.test(y, null = "Trend"))
+  za    <- ur.za(y, model = "both", lag = 4)
+
+  data.frame(
+    series           = label,
+    ADF_trend_stat   = round(adf_t@teststat[1], 3),
+    ADF_trend_cv5    = adf_t@cval[1, 2],
+    ADF_trend_reject = adf_t@teststat[1] < adf_t@cval[1, 2],
+    ADF_drift_stat   = round(adf_d@teststat[1], 3),
+    ADF_drift_cv5    = adf_d@cval[1, 2],
+    ADF_drift_reject = adf_d@teststat[1] < adf_d@cval[1, 2],
+    PP_p             = signif(pp$p.value, 3),
+    KPSS_level_p     = signif(kl$p.value, 3),
+    KPSS_trend_p     = signif(kt$p.value, 3),
+    ZA_stat          = round(za@teststat, 3),
+    ZA_cv5           = za@cval[2],
+    ZA_reject        = za@teststat < za@cval[2],
+    ZA_break_date    = format(y_dates[za@bpoint]),
+    stringsAsFactors = FALSE
+  )
+}
+
+votes_stationary <- function(u) sum(u$ADF_drift_reject, u$PP_p < ALPHA, u$KPSS_level_p > ALPHA)
+decide <- function(u) {
+  if (votes_stationary(u) >= 2)                                       return("stationary")
+  if (u$ADF_trend_reject && u$KPSS_trend_p > ALPHA)                   return("deterministic")
+  if (!u$ADF_trend_reject && u$ZA_reject)                             return("deterministic (broken trend)")
+  if (!u$ADF_trend_reject && !u$ZA_reject && u$KPSS_level_p <= ALPHA) return("stochastic")
+  if (u$ZA_reject)                                                    return("deterministic (broken trend)")
+  "stochastic"
+}
+
+ur_raw   <- ur_battery(y_raw, dates, "raw_level")
+ur_log   <- ur_battery(y_log, dates, "log_level")
+y_ret    <- diff(y_log)
+d_ret    <- tail(dates, -1)
+ur_diff1 <- ur_battery(y_ret, d_ret, "log_diff1")
+
+ur_all <- rbind(ur_raw, ur_log, ur_diff1)
+print(ur_all, row.names = FALSE)
+write.csv(ur_all, file.path(OUT, "3_unit_root_tests.csv"), row.names = FALSE)
+
+cat("\nVerdict on log(WTI):", decide(ur_log),
+    sprintf("(stationary votes = %d/3; forecast::ndiffs = %d)\n",
+            votes_stationary(ur_log), ndiffs(y_log)))
+cat("Verdict after 1st difference (weekly log-returns):", decide(ur_diff1),
+    sprintf("(stationary votes = %d/3)\n", votes_stationary(ur_diff1)))
+
+br_ret <- identify_breaks(y_ret, d_ret)
+cat("\nBreaks remaining in weekly log-returns diff(log(WTI)):\n")
+print(br_ret, row.names = FALSE)
+write.csv(br_ret, file.path(OUT, "4_breaks_log_returns.csv"), row.names = FALSE)
+
+p_ret <- ggplot(data.frame(date = d_ret, ret = 100 * y_ret), aes(date, ret)) +
+  geom_hline(yintercept = 0, colour = "#64748b", linetype = "dashed", linewidth = 0.45) +
+  geom_line(colour = "#1E2D40", linewidth = 0.5) +
+  scale_x_date(date_breaks = "1 year", date_labels = "%Y") +
+  labs(
+    title    = "Stationary First-Differenced Series: Weekly WTI Log-Returns (100 * diff(log(price)))",
+    subtitle = sprintf("Verdict: WTI log-price is I(1); 1st difference is stationary (no mean or variance breaks; 1 trend break at %s, p = %.4g)",
+                       br_ret$break_dates[br_ret$spec == "trend"], br_ret$supF_p[br_ret$spec == "trend"]),
+    x = NULL, y = "Weekly log-return (%)"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(plot.title = element_text(face = "bold", colour = "#1E2D40"),
+        plot.subtitle = element_text(colour = "#4a5568", size = 9.2),
+        panel.grid.minor = element_blank())
+
+ggsave(file.path(OUT, "2_log_returns_stationary.png"), p_ret, width = 9.5, height = 3.8, dpi = 300)
+p_ret
+```
+
+---
+
+## Cell 5: Rolling-Origin Forecasting Engine (5 Models + Naive × 5 Windows × 3 Horizons)
+
+Models are fitted on the log-price series `y_log` (so `auto.arima` differences internally as an `I(1)` model while `ETS`, `Theta`, `Prophet`, `Combo`, and `Naive` all forecast log-price levels directly on a common scale) and back-transformed to USD/barrel via `exp(pred_log)`.
+
+```{r forecast-engine}
+fit_predict_maxh <- function(train, train_dates, model_name, max_h) {
+  tryCatch({
+    if (model_name == "ARIMA") {
+      fit <- auto.arima(train, stepwise = TRUE, approximation = FALSE)
+      as.numeric(forecast(fit, h = max_h)$mean)
+    } else if (model_name == "ETS") {
+      fit <- ets(train)
+      as.numeric(forecast(fit, h = max_h)$mean)
+    } else if (model_name == "Theta") {
+      as.numeric(thetaf(train, h = max_h)$mean)
+    } else if (model_name == "Prophet") {
+      df_p <- data.frame(ds = train_dates, y = as.numeric(train))
+      fit  <- suppressMessages(suppressWarnings(
+        prophet(df_p,
+                yearly.seasonality  = FALSE,
+                weekly.seasonality  = FALSE,
+                daily.seasonality   = FALSE,
+                uncertainty.samples = 0)
+      ))
+      fut <- make_future_dataframe(fit, periods = max_h, freq = "week", include_history = FALSE)
+      as.numeric(predict(fit, fut)$yhat)
+    } else {
+      stop("Unknown model: ", model_name)
+    }
+  }, error = function(e) rep(NA_real_, max_h))
+}
+
+run_all_forecasts <- function(y_log, y_raw, dates, train_end, h_vec, strategies) {
+  n     <- length(y_log)
+  max_h <- max(h_vec)
+  base_models <- c("ARIMA", "ETS", "Theta", "Prophet")
+  records <- list()
+  idx <- 0L
+
+  # 1. Fixed-origin ("full") strategy
+  h_full_max <- n - train_end
+  train_full <- y_log[1:train_end]
+  dates_full <- dates[1:train_end]
+  full_fc <- lapply(base_models, function(m) fit_predict_maxh(train_full, dates_full, m, h_full_max))
+  names(full_fc) <- base_models
+
+  for (h in h_vec) {
+    origins <- train_end:(n - h)
+    targets <- origins + h
+    steps   <- targets - train_end
+    for (m in base_models) {
+      p_log <- full_fc[[m]][steps]
+      idx <- idx + 1L
+      records[[idx]] <- data.frame(
+        model = m, window = "full", h = h,
+        origin_idx = origins, target_idx = targets,
+        target_date = dates[targets],
+        actual_log = y_log[targets], pred_log = p_log,
+        actual_usd = y_raw[targets], pred_usd = exp(p_log),
+        stringsAsFactors = FALSE
+      )
+    }
+    p_combo <- rowMeans(cbind(
+      full_fc[["ARIMA"]][steps], full_fc[["ETS"]][steps],
+      full_fc[["Theta"]][steps], full_fc[["Prophet"]][steps]
+    ), na.rm = TRUE)
+    idx <- idx + 1L
+    records[[idx]] <- data.frame(
+      model = "Combo", window = "full", h = h,
+      origin_idx = origins, target_idx = targets,
+      target_date = dates[targets],
+      actual_log = y_log[targets], pred_log = p_combo,
+      actual_usd = y_raw[targets], pred_usd = exp(p_combo),
+      stringsAsFactors = FALSE
+    )
+  }
+
+  # 2. Dynamic strategies (recursive, rolling_26, rolling_52, rolling_104)
+  dyn_names   <- setdiff(names(strategies), "full")
+  all_origins <- train_end:(n - min(h_vec))
+
+  for (w_name in dyn_names) {
+    s <- strategies[[w_name]]
+    fc_mats <- lapply(base_models, function(m) matrix(NA_real_, nrow = length(all_origins), ncol = max_h))
+    names(fc_mats) <- base_models
+
+    for (i in seq_along(all_origins)) {
+      orig    <- all_origins[i]
+      win_idx <- if (s$type == "recursive") 1L:orig else max(1L, orig - s$window + 1L):orig
+      tr      <- y_log[win_idx]
+      tr_dt   <- dates[win_idx]
+      for (m in base_models) {
+        fc_mats[[m]][i, ] <- fit_predict_maxh(tr, tr_dt, m, max_h)
+      }
+    }
+
+    for (h in h_vec) {
+      valid_i <- which(all_origins + h <= n)
+      origins <- all_origins[valid_i]
+      targets <- origins + h
+
+      for (m in base_models) {
+        p_log <- fc_mats[[m]][valid_i, h]
+        idx <- idx + 1L
+        records[[idx]] <- data.frame(
+          model = m, window = w_name, h = h,
+          origin_idx = origins, target_idx = targets,
+          target_date = dates[targets],
+          actual_log = y_log[targets], pred_log = p_log,
+          actual_usd = y_raw[targets], pred_usd = exp(p_log),
+          stringsAsFactors = FALSE
+        )
+      }
+      p_combo <- rowMeans(cbind(
+        fc_mats[["ARIMA"]][valid_i, h], fc_mats[["ETS"]][valid_i, h],
+        fc_mats[["Theta"]][valid_i, h], fc_mats[["Prophet"]][valid_i, h]
+      ), na.rm = TRUE)
+      idx <- idx + 1L
+      records[[idx]] <- data.frame(
+        model = "Combo", window = w_name, h = h,
+        origin_idx = origins, target_idx = targets,
+        target_date = dates[targets],
+        actual_log = y_log[targets], pred_log = p_combo,
+        actual_usd = y_raw[targets], pred_usd = exp(p_combo),
+        stringsAsFactors = FALSE
+      )
+    }
+  }
+
+  # 3. Naive random-walk benchmark
+  for (h in h_vec) {
+    origins <- train_end:(n - h)
+    targets <- origins + h
+    p_log   <- y_log[origins]
+    idx <- idx + 1L
+    records[[idx]] <- data.frame(
+      model = "Naive", window = "benchmark", h = h,
+      origin_idx = origins, target_idx = targets,
+      target_date = dates[targets],
+      actual_log = y_log[targets], pred_log = p_log,
+      actual_usd = y_raw[targets], pred_usd = y_raw[origins],
+      stringsAsFactors = FALSE
+    )
+  }
+
+  do.call(rbind, records)
+}
+
+t0 <- Sys.time()
+fc_all <- run_all_forecasts(y_log, y_raw, dates, TRAIN_END, H_VEC, STRATEGIES)
+cat(sprintf("Completed %d forecast rows in %.1f sec\n",
+            nrow(fc_all), as.numeric(difftime(Sys.time(), t0, units = "secs"))))
+write.csv(fc_all, file.path(OUT, "forecasts_all.csv"), row.names = FALSE)
+```
+
+---
+
+## Cell 6: Error Metrics, Best Models per Horizon, Diebold–Mariano Tests & Simulation Rule Check
+
+```{r metrics-and-dm}
+scale_log <- mean(abs(diff(y_log[1:TRAIN_END])))
+scale_usd <- mean(abs(diff(y_raw[1:TRAIN_END])))
+
+metrics <- fc_all %>%
+  mutate(
+    err_log = actual_log - pred_log,
+    err_usd = actual_usd - pred_usd
+  ) %>%
+  group_by(h, model, window) %>%
+  summarise(
+    n_eval    = sum(!is.na(err_log)),
+    RMSE_log  = sqrt(mean(err_log^2, na.rm = TRUE)),
+    MAE_log   = mean(abs(err_log), na.rm = TRUE),
+    MASE_log  = MAE_log / scale_log,
+    ME_log    = mean(err_log, na.rm = TRUE),
+    SD_log    = sd(err_log, na.rm = TRUE),
+    RMSE_usd  = sqrt(mean(err_usd^2, na.rm = TRUE)),
+    MAE_usd   = mean(abs(err_usd), na.rm = TRUE),
+    MAPE_pct  = 100 * mean(abs(err_usd) / actual_usd, na.rm = TRUE),
+    sMAPE_pct = 100 * mean(2 * abs(err_usd) / (abs(actual_usd) + abs(pred_usd)), na.rm = TRUE),
+    MASE_usd  = MAE_usd / scale_usd,
+    ME_usd    = mean(err_usd, na.rm = TRUE),
+    .groups   = "drop"
+  ) %>%
+  group_by(h) %>%
+  arrange(RMSE_log, .by_group = TRUE) %>%
+  mutate(rank_RMSE_log = row_number(),
+         rank_MAE_log  = rank(MAE_log, ties.method = "min"),
+         rank_RMSE_usd = rank(RMSE_usd, ties.method = "min")) %>%
+  ungroup()
+
+safe_dm <- function(e1, e2, h) {
+  ok <- !is.na(e1) & !is.na(e2)
+  e1 <- e1[ok]; e2 <- e2[ok]
+  if (length(e1) < 10 || all(abs(e1 - e2) < 1e-12)) return(c(stat = NA_real_, p = NA_real_))
+  res <- tryCatch(dm.test(e1, e2, h = h, power = 2), error = function(e) NULL)
+  if (is.null(res)) return(c(stat = NA_real_, p = NA_real_))
+  c(stat = unname(as.numeric(res$statistic)), p = unname(as.numeric(res$p.value)))
+}
+
+best_by_h <- metrics %>% filter(rank_RMSE_log == 1)
+
+dm_rows <- list()
+for (i in seq_len(nrow(metrics))) {
+  r <- metrics[i, ]
+  e_cand <- fc_all %>%
+    filter(h == r$h, model == r$model, window == r$window) %>%
+    arrange(target_idx) %>%
+    mutate(err = actual_log - pred_log) %>%
+    pull(err)
+
+  if (r$model != "Naive" && r$window != "recursive") {
+    e_rec <- fc_all %>%
+      filter(h == r$h, model == r$model, window == "recursive") %>%
+      arrange(target_idx) %>%
+      mutate(err = actual_log - pred_log) %>%
+      pull(err)
+    dm_rec <- safe_dm(e_cand, e_rec, r$h)
+  } else {
+    dm_rec <- c(stat = NA_real_, p = NA_real_)
+  }
+
+  b <- best_by_h %>% filter(h == r$h)
+  if (!(r$model == b$model && r$window == b$window)) {
+    e_best <- fc_all %>%
+      filter(h == r$h, model == b$model, window == b$window) %>%
+      arrange(target_idx) %>%
+      mutate(err = actual_log - pred_log) %>%
+      pull(err)
+    dm_best <- safe_dm(e_cand, e_best, r$h)
+  } else {
+    dm_best <- c(stat = NA_real_, p = NA_real_)
+  }
+
+  if (r$model != "Naive") {
+    e_nv <- fc_all %>%
+      filter(h == r$h, model == "Naive") %>%
+      arrange(target_idx) %>%
+      mutate(err = actual_log - pred_log) %>%
+      pull(err)
+    dm_nv <- safe_dm(e_cand, e_nv, r$h)
+  } else {
+    dm_nv <- c(stat = NA_real_, p = NA_real_)
+  }
+
+  dm_rows[[i]] <- data.frame(
+    DM_vs_rec_stat   = round(dm_rec["stat"], 3),
+    DM_vs_rec_p      = signif(dm_rec["p"], 3),
+    DM_vs_best_stat  = round(dm_best["stat"], 3),
+    DM_vs_best_p     = signif(dm_best["p"], 3),
+    DM_vs_naive_stat = round(dm_nv["stat"], 3),
+    DM_vs_naive_p    = signif(dm_nv["p"], 3)
+  )
+}
+
+metrics_full <- bind_cols(metrics, bind_rows(dm_rows))
+write.csv(metrics_full, file.path(OUT, "metrics_by_horizon.csv"), row.names = FALSE)
+write.csv(best_by_h,    file.path(OUT, "best_models_by_horizon.csv"), row.names = FALSE)
+
+combo_sens <- fc_all %>%
+  filter(model %in% c("ARIMA", "ETS", "Theta", "Prophet"), window != "full") %>%
+  select(h, window, target_idx, actual_log, model, pred_log) %>%
+  pivot_wider(names_from = model, values_from = pred_log) %>%
+  rowwise() %>%
+  mutate(
+    Combo3_mean   = mean(c(ARIMA, ETS, Theta)),
+    Combo4_mean   = mean(c(ARIMA, ETS, Theta, Prophet)),
+    Combo4_median = median(c(ARIMA, ETS, Theta, Prophet))
+  ) %>%
+  ungroup() %>%
+  pivot_longer(c(Combo3_mean, Combo4_mean, Combo4_median), names_to = "combo_type", values_to = "pred") %>%
+  left_join(
+    fc_all %>% filter(model == "Naive") %>% transmute(h, target_idx, e_naive = actual_log - pred_log),
+    by = c("h", "target_idx")
+  ) %>%
+  mutate(err = actual_log - pred) %>%
+  group_by(h, combo_type, window) %>%
+  arrange(target_idx, .by_group = TRUE) %>%
+  summarise(
+    RMSE = round(sqrt(mean(err^2)), 4),
+    MAE  = round(mean(abs(err)), 4),
+    Bias = round(mean(err), 4),
+    DM_vs_naive_p = signif(safe_dm(err, e_naive, first(h))["p"], 3),
+    .groups = "drop"
+  ) %>%
+  group_by(h, combo_type) %>% slice_min(RMSE, n = 1, with_ties = FALSE) %>% ungroup()
+write.csv(combo_sens, file.path(OUT, "combo_sensitivity.csv"), row.names = FALSE)
+
+cat("=== BEST MODEL x WINDOW PER HORIZON (by Log-Price RMSE) ===\n")
+print(as.data.frame(
+  metrics_full %>%
+    filter(rank_RMSE_log == 1) %>%
+    select(h, model, window, n_eval, RMSE_log, MAE_log, MASE_log, ME_log,
+           RMSE_usd, MAE_usd, MAPE_pct, sMAPE_pct)
+), row.names = FALSE)
+
+for (hh in H_VEC) {
+  cat(sprintf("\n==================== HORIZON h = %d ====================\n", hh))
+  tab <- metrics_full %>%
+    filter(h == hh) %>%
+    select(rank_RMSE_log, model, window, RMSE_log, MAE_log, MASE_log, ME_log,
+           RMSE_usd, MAE_usd, MAPE_pct, sMAPE_pct, DM_vs_rec_p, DM_vs_best_p) %>%
+    mutate(across(c(RMSE_log, MAE_log, MASE_log, ME_log), ~ round(.x, 4)),
+           RMSE_usd = round(RMSE_usd, 2), MAE_usd = round(MAE_usd, 2),
+           MAPE_pct = round(MAPE_pct, 2), sMAPE_pct = round(sMAPE_pct, 2))
+  print(as.data.frame(tab), row.names = FALSE)
+}
+
+cat("\n=== CHECK AGAINST CHAPTER 4 SIMULATION RULES ===\n")
+sim_check <- metrics_full %>%
+  filter(model != "Naive") %>%
+  select(h, model, window, RMSE_log) %>%
+  pivot_wider(names_from = window, values_from = RMSE_log) %>%
+  mutate(
+    roll52_vs_rec_pct = round(100 * (rolling_52 - recursive) / recursive, 1),
+    roll26_vs_rec_pct = round(100 * (rolling_26 - recursive) / recursive, 1),
+    best_window = c("full", "recursive", "rolling_26", "rolling_52", "rolling_104")[
+      max.col(-cbind(full, recursive, rolling_26, rolling_52, rolling_104), ties.method = "first")
+    ]
+  )
+print(as.data.frame(sim_check), row.names = FALSE)
+write.csv(sim_check, file.path(OUT, "simulation_rule_check.csv"), row.names = FALSE)
+```
+
+---
+
+## Cell 7: Per-Horizon Forecast Plots ($h = 1, 4, 8$)
+
+```{r per-horizon-plots, fig.width=10, fig.height=5.0}
+model_cols <- c(
+  "Actual"  = "#111827",
+  "ARIMA"   = "#1E2D40",
+  "ETS"     = "#2b6cb0",
+  "Theta"   = "#d97706",
+  "Prophet" = "#7c3aed",
+  "Combo"   = "#0f766e",
+  "Naive"   = "#94a3b8"
+)
+
+make_horizon_plot <- function(hh) {
+  top_per_model <- metrics_full %>%
+    filter(h == hh) %>%
+    group_by(model) %>%
+    slice_min(RMSE_log, n = 1, with_ties = FALSE) %>%
+    ungroup()
+
+  winner <- top_per_model %>% slice_min(RMSE_log, n = 1, with_ties = FALSE)
+
+  actual_df <- fc_all %>%
+    filter(h == hh, model == winner$model, window == winner$window) %>%
+    transmute(date = target_date, series = "Actual",
+              val_log = actual_log, val_usd = actual_usd, lw = 0.90, lt = "solid")
+
+  pred_df <- fc_all %>%
+    filter(h == hh) %>%
+    inner_join(top_per_model %>% select(model, window, RMSE_log), by = c("model", "window")) %>%
+    mutate(
+      is_win = (model == winner$model & window == winner$window),
+      series = ifelse(is_win,
+                      sprintf("WINNER: %s (%s) [RMSE=%.4f]", model, window, RMSE_log),
+                      sprintf("%s (%s) [RMSE=%.4f]", model, window, RMSE_log)),
+      lw = ifelse(is_win, 0.85, 0.50),
+      lt = ifelse(model == "Naive", "dotted", ifelse(is_win, "solid", "dashed"))
+    ) %>%
+    transmute(date = target_date, series, val_log = pred_log, val_usd = pred_usd, lw, lt)
+
+  plot_dat <- bind_rows(actual_df, pred_df)
+
+  pal <- c("Actual" = "#111827")
+  for (r in seq_len(nrow(top_per_model))) {
+    m <- top_per_model$model[r]
+    w_s <- top_per_model$window[r]
+    rm_v <- top_per_model$RMSE_log[r]
+    lbl <- ifelse(m == winner$model && w_s == winner$window,
+                  sprintf("WINNER: %s (%s) [RMSE=%.4f]", m, w_s, rm_v),
+                  sprintf("%s (%s) [RMSE=%.4f]", m, w_s, rm_v))
+    pal[lbl] <- ifelse(m == winner$model && w_s == winner$window, "#d43c3d", model_cols[m])
+  }
+
+  # Plot on USD/barrel scale (clamped only if an outlier model blows up, here log-scale is primary)
+  p1 <- ggplot(plot_dat, aes(x = date, y = val_log, colour = series, linewidth = lw, linetype = lt)) +
+    geom_line() +
+    scale_colour_manual(values = pal, name = NULL) +
+    scale_linewidth_identity() +
+    scale_linetype_identity() +
+    scale_x_date(date_breaks = "4 months", date_labels = "%b\n%Y") +
+    labs(
+      title    = sprintf("WTI Crude Oil — Horizon h = %d Week(s) Ahead | Best: %s (%s)", hh, winner$model, winner$window),
+      subtitle = sprintf("Winner metrics — Log scale: RMSE = %.4f, MAE = %.4f, MASE = %.2f | USD/bbl: RMSE = $%.2f, MAE = $%.2f, MAPE = %.1f%%, sMAPE = %.1f%%",
+                         winner$RMSE_log, winner$MAE_log, winner$MASE_log,
+                         winner$RMSE_usd, winner$MAE_usd, winner$MAPE_pct, winner$sMAPE_pct),
+      x = NULL, y = "log(WTI price, USD/bbl)"
+    ) +
+    theme_minimal(base_size = 10.5) +
+    theme(
+      plot.title = element_text(face = "bold", colour = "#1E2D40"),
+      plot.subtitle = element_text(colour = "#4a5568", size = 8.8),
+      legend.position = "bottom",
+      legend.text = element_text(size = 8.0),
+      panel.grid.minor = element_blank()
+    ) +
+    guides(colour = guide_legend(ncol = 3, override.aes = list(linewidth = 0.9)))
+
+  ggsave(file.path(OUT, sprintf("plot_h%d_forecasts.png", hh)), p1, width = 10, height = 5.0, dpi = 300)
+  print(p1)
+
+  # USD/barrel plot of Actual vs Winner vs Naive
+  orig_df <- bind_rows(
+    actual_df %>% transmute(date, label = "Actual WTI (USD/bbl)", price = val_usd),
+    fc_all %>% filter(h == hh, model == winner$model, window == winner$window) %>%
+      transmute(date = target_date, label = sprintf("Winner: %s (%s)", winner$model, winner$window), price = pred_usd),
+    fc_all %>% filter(h == hh, model == "Naive") %>%
+      transmute(date = target_date, label = "Naive (RW)", price = pred_usd)
+  )
+  p_usd <- ggplot(orig_df, aes(x = date, y = price, colour = label, linetype = label)) +
+    geom_line(linewidth = 0.72) +
+    scale_colour_manual(values = setNames(c("#111827", "#d43c3d", "#94a3b8"),
+                                          c("Actual WTI (USD/bbl)",
+                                            sprintf("Winner: %s (%s)", winner$model, winner$window),
+                                            "Naive (RW)")), name = NULL) +
+    scale_linetype_manual(values = setNames(c("solid", "solid", "dotted"),
+                                            c("Actual WTI (USD/bbl)",
+                                              sprintf("Winner: %s (%s)", winner$model, winner$window),
+                                              "Naive (RW)")), name = NULL) +
+    scale_x_date(date_breaks = "4 months", date_labels = "%b\n%Y") +
+    scale_y_continuous(labels = label_dollar(accuracy = 1)) +
+    labs(
+      title = sprintf("WTI Crude Oil — Horizon h = %d Back-Transformed Forecasts (USD/barrel)", hh),
+      subtitle = sprintf("Winner %s (%s): RMSE = $%.2f/bbl | MAE = $%.2f/bbl | MAPE = %.1f%% | sMAPE = %.1f%%",
+                         winner$model, winner$window, winner$RMSE_usd, winner$MAE_usd,
+                         winner$MAPE_pct, winner$sMAPE_pct),
+      x = NULL, y = "WTI Spot Price (USD/bbl)"
+    ) +
+    theme_minimal(base_size = 10.5) +
+    theme(plot.title = element_text(face = "bold", colour = "#1E2D40"),
+          plot.subtitle = element_text(colour = "#4a5568", size = 9),
+          legend.position = "bottom", panel.grid.minor = element_blank())
+  ggsave(file.path(OUT, sprintf("plot_h%d_usd.png", hh)), p_usd, width = 9.5, height = 4.0, dpi = 300)
+}
+
+for (hh in H_VEC) make_horizon_plot(hh)
+```
+
+---
+
+## Cell 8: Cross-Horizon RMSE Comparison & Error Diagnostics
+
+```{r summary-error-plots, fig.width=10.5, fig.height=4.8}
+naive_ref <- metrics_full %>%
+  filter(model == "Naive") %>%
+  transmute(h_lab = factor(paste0("h = ", h, " week(s)"),
+                           levels = paste0("h = ", H_VEC, " week(s)")),
+            RMSE_log)
+
+plot_df <- metrics_full %>%
+  filter(model != "Naive", window != "full") %>%
+  mutate(
+    h_lab  = factor(paste0("h = ", h, " week(s)"), levels = paste0("h = ", H_VEC, " week(s)")),
+    window = factor(window, levels = c("recursive", "rolling_104", "rolling_52", "rolling_26")),
+    model  = factor(model,  levels = c("ARIMA", "ETS", "Theta", "Prophet", "Combo"))
+  )
+
+full_range <- range(metrics_full$RMSE_log[metrics_full$window == "full"], na.rm = TRUE)
+
+p_comp <- ggplot(plot_df, aes(x = window, y = RMSE_log, fill = model)) +
+  geom_col(position = position_dodge(width = 0.80), width = 0.74) +
+  geom_hline(data = naive_ref, aes(yintercept = RMSE_log),
+             colour = "#d43c3d", linetype = "dashed", linewidth = 0.65) +
+  facet_wrap(~ h_lab, scales = "free_y", ncol = 3) +
+  scale_fill_manual(values = c("ARIMA" = "#1E2D40", "ETS" = "#2b6cb0",
+                               "Theta" = "#d97706", "Prophet" = "#7c3aed",
+                               "Combo" = "#0f766e"), name = "Model") +
+  labs(
+    title    = "WTI Out-of-Sample RMSE (Log-Price Scale) — Dynamic Windows Across Horizons",
+    subtitle = sprintf("Red dashed line = Naive RW benchmark | Static 'full' window omitted for scale (RMSE = %.3f–%.3f; see table)",
+                       full_range[1], full_range[2]),
+    x = NULL, y = "RMSE (log-price scale)"
+  ) +
+  theme_minimal(base_size = 10) +
+  theme(
+    plot.title = element_text(face = "bold", colour = "#1E2D40"),
+    plot.subtitle = element_text(colour = "#4a5568", size = 9),
+    axis.text.x = element_text(angle = 25, hjust = 1),
+    legend.position = "bottom",
+    panel.grid.minor = element_blank(),
+    strip.text = element_text(face = "bold", colour = "#1E2D40", size = 10)
+  )
+
+ggsave(file.path(OUT, "plot_rmse_model_window_horizons.png"), p_comp, width = 10.5, height = 4.6, dpi = 300)
+p_comp
+
+# Forecast errors over time (USD/barrel) for the best model at each horizon
+err_best_df <- fc_all %>%
+  inner_join(best_by_h %>% select(h, model, window, RMSE_log, RMSE_usd, ME_usd), by = c("h", "model", "window")) %>%
+  mutate(
+    err_usd = actual_usd - pred_usd,
+    panel   = factor(sprintf("h = %d: %s (%s)  |  Log RMSE = %.4f | USD RMSE = $%.2f, Bias = $%+.2f",
+                             h, model, window, RMSE_log, RMSE_usd, ME_usd),
+                     levels = sprintf("h = %d: %s (%s)  |  Log RMSE = %.4f | USD RMSE = $%.2f, Bias = $%+.2f",
+                                      best_by_h$h, best_by_h$model, best_by_h$window,
+                                      best_by_h$RMSE_log, best_by_h$RMSE_usd, best_by_h$ME_usd))
+  )
+
+p_err <- ggplot(err_best_df, aes(x = target_date, y = err_usd)) +
+  geom_hline(yintercept = 0, colour = "#64748b", linetype = "dashed", linewidth = 0.5) +
+  geom_col(fill = "#1E2D40", alpha = 0.72, width = 5) +
+  facet_wrap(~ panel, ncol = 1, scales = "free_y") +
+  scale_x_date(date_breaks = "6 months", date_labels = "%b %Y") +
+  scale_y_continuous(labels = label_dollar(accuracy = 1)) +
+  labs(
+    title    = "WTI Forecast Errors Over Time (Actual − Predicted, USD/bbl) for Best Model per Horizon",
+    subtitle = "Positive bars = under-prediction (actual > forecast); negative bars = over-prediction",
+    x = NULL, y = "Forecast error (USD/bbl)"
+  ) +
+  theme_minimal(base_size = 10) +
+  theme(
+    plot.title = element_text(face = "bold", colour = "#1E2D40"),
+    plot.subtitle = element_text(colour = "#4a5568", size = 9),
+    plot.margin = margin(8, 22, 8, 8),
+    panel.grid.minor = element_blank(),
+    strip.text = element_text(face = "bold", colour = "#1E2D40", size = 9.3)
+  )
+
+ggsave(file.path(OUT, "plot_errors_best_by_horizon.png"), p_err, width = 9.5, height = 6.2, dpi = 300)
+p_err
+```

@@ -1,0 +1,10 @@
+"h","combo_type","window","RMSE","MAE","Bias","DM_vs_naive_p"
+1,"Combo3_mean","rolling_52",0.0416,0.032,-0.001,0.781
+1,"Combo4_mean","rolling_26",0.0428,0.0334,-0.0014,0.21
+1,"Combo4_median","rolling_52",0.0415,0.0321,-0.001,0.96
+4,"Combo3_mean","rolling_52",0.0786,0.0637,-0.0044,0.891
+4,"Combo4_mean","rolling_52",0.0817,0.0679,-0.0035,0.274
+4,"Combo4_median","recursive",0.0782,0.0635,-0.006,0.881
+8,"Combo3_mean","rolling_52",0.1112,0.0919,-0.0118,0.829
+8,"Combo4_mean","rolling_52",0.1178,0.0954,-0.0105,0.194
+8,"Combo4_median","recursive",0.1116,0.0892,-0.0138,0.343

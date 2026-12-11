@@ -1,0 +1,4 @@
+"series","ADF_trend_stat","ADF_trend_cv5","ADF_trend_reject","ADF_drift_stat","ADF_drift_cv5","ADF_drift_reject","PP_p","KPSS_level_p","KPSS_trend_p","ZA_stat","ZA_cv5","ZA_reject","ZA_break_date"
+"raw_level",-2.314,-3.42,FALSE,-2.014,-2.87,FALSE,0.58,0.01,0.01,-3.544,-5.08,FALSE,"2021-01-01"
+"log_level",-2.908,-3.42,FALSE,-2.562,-2.87,FALSE,0.0117,0.01,0.01,-4.213,-5.08,FALSE,"2020-11-06"
+"log_diff1",-17.926,-3.42,TRUE,-17.952,-2.87,TRUE,0.01,0.1,0.1,-10.834,-5.08,TRUE,"2020-04-24"

@@ -1,0 +1,2 @@
+"n","start","end","min_cases","median_cases","max_cases","lambda_guerrero","lambda_mle","ADF_drift","ADF_trend","PP_p","KPSS_level_p","KPSS_trend_p","ZA_stat","ZA_cv5"
+167,"2020-03-02","2023-05-08",391,406095,5650933,0.1941,0.2,-4.396,-4.432,0.0391,0.1,0.01,-4.5,-5.08

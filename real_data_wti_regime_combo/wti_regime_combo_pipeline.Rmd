@@ -1,0 +1,676 @@
+---
+title: "WTI Crude Oil (Stationary Returns): Within-Break Regime Fitting & Regime-Combination Pipeline"
+output:
+  html_notebook:
+    toc: true
+    toc_float: true
+    theme: flatly
+---
+
+This standalone pipeline tests a **break-aware, strictly stationary forecasting architecture** on Weekly WTI Crude Oil (`FRED: WCOILWTICO`, 2018–2024):
+
+1. **Achieve stationarity first:** Transform strictly positive spot prices via `log(price)` and first-difference into **stationary weekly log-returns** $r_t = \Delta \log(P_t)$ (`ADF = -17.95`, `PP p = 0.01`, `KPSS p = 0.10`).
+2. **Leak-free recursive structural break detection:** At every origin $t$ (refreshed quarterly on `1:t` only, minimum regime length $26$ weeks), Bai–Perron partitions the history into disjoint regimes $D_1, D_2, \dots, D_R$.
+3. **Fit models *inside each break regime*:** Within every regime $D_r$ ($r = 1, \dots, R$), fit **ARIMA**, **ETS**, **Theta**, and **Prophet** strictly on that regime's stationary weekly log-returns (with ARIMA/ETS state refiltered up to origin $t$).
+4. **Combine within-regime forecasts across breaks** using 5 break-aware strategies + 3 benchmarks:
+   - `Regime_Equal`: equal-weight average across all disjoint regimes $D_1, \dots, D_R$
+   - `Regime_Recency`: exponentially recency-weighted across disjoint regimes ($w_r \propto 0.5^{R-r}$)
+   - `Regime_InvVar`: inverse-variance (precision) weighted across disjoint regimes ($w_r \propto 1/\hat{\sigma}_r^2$, automatically downweighting high-volatility crash regimes!)
+   - `Current_Regime`: post-last-break regime $D_R$ only
+   - `PostBreak_AveW`: post-break window averaging, adapted from Pesaran & Pick (2011) (averages over break-dated start windows $[\tau_{r-1}+1, t]$)
+   - Benchmarks (also on stationary returns): `Rolling_52`, `Recursive_Full`, and `Naive_RW` ($\hat{r} \equiv 0$)
+   - Plus `Super_Combo` (combining all 4 model families under each regime strategy).
+5. **Reconstruct & evaluate on both scales:** Direct stationary return errors ($\hat{r}_{t+h|t}$) AND reconstructed log-price ($\hat{y}_{t+h|t} = y_t + \sum_{k=1}^h \hat{r}_{t+k|t}$) & USD/barrel ($\exp(\hat{y}_{t+h|t})$) errors across $h = 1, 4, 8$.
+
+---
+
+## Cell 1: Setup, Packages & Parameters
+
+```{r setup, message=FALSE, warning=FALSE}
+suppressPackageStartupMessages({
+  library(forecast)     # auto.arima, Arima, ets, thetaf, dm.test
+  library(prophet)      # prophet
+  library(strucchange)  # breakpoints, Fstats, sctest
+  library(tseries)      # kpss.test, pp.test
+  library(urca)         # ur.df, ur.za
+  library(dplyr)
+  library(tidyr)
+  library(ggplot2)
+  library(scales)
+})
+options(width = 150)
+
+OUT <- "output"
+dir.create(OUT, recursive = TRUE, showWarnings = FALSE)
+
+START_DATE    <- as.Date("2018-01-01")
+END_DATE      <- as.Date("2024-12-31")
+TRAIN_END     <- 209L        # 2018-2021 (4 yrs); 156 test weeks (2022-2024)
+H_VEC         <- c(1L, 4L, 8L)
+MIN_REGIME    <- 26L         # minimum regime length in weeks for Bai-Perron
+BP_STEP       <- 13L         # refresh leak-free Bai-Perron breaks quarterly (every 13 wks)
+RECENCY_DECAY <- 0.5         # exponential decay across older regimes
+```
+
+---
+
+## Cell 2: Load WTI Data, Achieve Stationarity & Characterize Disjoint Regimes
+
+```{r load-and-regimes, fig.width=9.5, fig.height=4.4}
+WTI_FILE <- file.path("..", "real_data_wti_oil", "data", "wti_weekly_fred.csv")
+stopifnot(file.exists(WTI_FILE))
+
+raw <- read.csv(WTI_FILE, stringsAsFactors = FALSE)
+d <- data.frame(date = as.Date(raw[[1]]), price = suppressWarnings(as.numeric(raw[[2]])))
+d <- d[!is.na(d$date) & d$date >= START_DATE & d$date <= END_DATE, ]
+d <- d[order(d$date), ]
+rownames(d) <- NULL
+stopifnot(sum(is.na(d$price)) == 0, all(d$price > 0))
+
+dates <- d$date
+y_usd <- d$price
+y_log <- log(y_usd)
+n     <- length(y_log)
+
+# Stationary series: weekly log-returns (aligned with index 2..n; ret[t] = y_log[t] - y_log[t-1])
+ret <- c(NA_real_, diff(y_log))
+
+# Verify stationarity on full return series
+r_clean <- ret[-1]
+adf_r <- ur.df(r_clean, type = "drift", lags = 8, selectlags = "AIC")
+pp_r  <- suppressWarnings(pp.test(r_clean))
+kp_r  <- suppressWarnings(kpss.test(r_clean, null = "Level"))
+cat(sprintf("Stationary WTI log-returns (n = %d): ADF = %.3f (cv=%.2f), PP p = %.3f, KPSS p = %.3f\n",
+            length(r_clean), adf_r@teststat[1], adf_r@cval[1, 2], pp_r$p.value, kp_r$p.value))
+
+# Full-sample Bai-Perron regimes (for descriptive characterization only — forecasting uses strictly leak-free breaks!)
+bp_desc <- breakpoints(y ~ t, data = data.frame(y = y_log, t = seq_len(n)), h = MIN_REGIME)
+br_desc <- na.omit(bp_desc$breakpoints)
+cuts_desc <- c(0L, br_desc, n)
+
+reg_tab <- do.call(rbind, lapply(seq_len(length(cuts_desc) - 1L), function(r) {
+  idx <- (cuts_desc[r] + 1L):cuts_desc[r + 1L]
+  rr  <- na.omit(ret[idx])
+  adf <- ur.df(rr, type = "drift", lags = 4, selectlags = "AIC")
+  kp  <- suppressWarnings(kpss.test(rr, null = "Level"))
+  fit_ar <- auto.arima(rr, stepwise = TRUE, approximation = FALSE)
+  ord <- arimaorder(fit_ar)
+  data.frame(
+    regime      = paste0("R", r),
+    start_date  = format(dates[min(idx)]),
+    end_date    = format(dates[max(idx)]),
+    n_weeks     = length(idx),
+    mean_usd    = round(mean(y_usd[idx]), 2),
+    mean_ret_pct = round(100 * mean(rr), 3),
+    sd_ret_pct  = round(100 * sd(rr), 2),
+    inv_var_wt  = NA_real_,
+    ADF_stat    = round(adf@teststat[1], 2),
+    KPSS_p      = signif(kp$p.value, 2),
+    ARIMA_spec  = sprintf("(%d,%d,%d)", ord["p"], ord["d"], ord["q"]),
+    stringsAsFactors = FALSE
+  )
+}))
+iv <- 1 / (reg_tab$sd_ret_pct^2)
+reg_tab$inv_var_wt <- round(100 * iv / sum(iv), 1)
+print(reg_tab, row.names = FALSE)
+write.csv(reg_tab, file.path(OUT, "0_regime_summary.csv"), row.names = FALSE)
+
+# Plot disjoint regimes on log(WTI) with shaded alternating bands
+reg_rects <- data.frame(
+  xmin = dates[cuts_desc[-length(cuts_desc)] + 1L],
+  xmax = dates[cuts_desc[-1L]],
+  regime = factor(paste0("Regime ", seq_len(length(cuts_desc) - 1L))),
+  fill_grp = factor(seq_len(length(cuts_desc) - 1L) %% 2)
+)
+
+p_reg <- ggplot(data.frame(date = dates, y = y_log), aes(date, y)) +
+  geom_rect(data = reg_rects, aes(xmin = xmin, xmax = xmax, ymin = -Inf, ymax = Inf, fill = fill_grp),
+            inherit.aes = FALSE, alpha = 0.08, show.legend = FALSE) +
+  scale_fill_manual(values = c("0" = "#1E2D40", "1" = "#0f766e")) +
+  geom_line(colour = "#1E2D40", linewidth = 0.65) +
+  geom_vline(xintercept = dates[br_desc], colour = "#d43c3d", linetype = "dashed", linewidth = 0.55) +
+  geom_vline(xintercept = dates[TRAIN_END], colour = "#2b6cb0", linetype = "solid", linewidth = 0.7) +
+  scale_x_date(date_breaks = "1 year", date_labels = "%Y") +
+  labs(
+    title    = sprintf("Disjoint Bai-Perron Regimes on Weekly WTI (h_min = %d weeks, %d Regimes)", MIN_REGIME, nrow(reg_tab)),
+    subtitle = "Red dashed: structural breaks | Blue solid: initial train/test split (2021-12-31) | Forecasting detects breaks strictly recursively on 1:t",
+    x = NULL, y = "log(WTI price, USD/bbl)"
+  ) +
+  theme_minimal(base_size = 10.5) +
+  theme(plot.title = element_text(face = "bold", colour = "#1E2D40"),
+        plot.subtitle = element_text(colour = "#4a5568", size = 9),
+        panel.grid.minor = element_blank())
+
+ggsave(file.path(OUT, "0_disjoint_regimes.png"), p_reg, width = 9.5, height = 4.2, dpi = 300)
+p_reg
+```
+
+---
+
+## Cell 3: Leak-Free Within-Regime Fitting & Combination Engine (Stationary Log-Returns)
+
+At every origin $t \in \{209, \dots, 364\}$:
+1. Breakpoints $\tau_1 < \dots < \tau_m$ are estimated strictly on `y_log[1:t]` (refreshed every `BP_STEP = 13` weeks).
+2. Each base model (`ARIMA`, `ETS`, `Theta`, `Prophet`) is fitted **inside every disjoint regime** $D_1, \dots, D_R$ on strictly stationary weekly log-returns $r_{D_r}$.
+   - For historical regimes $r < R$, ARIMA and ETS parameters $\hat{\theta}_r$ are refiltered through the recent stationary returns up to $t$ (`Arima(..., model = fit_r)` / `ets(..., model = fit_r, use.initial.values = FALSE)`). Historical-regime Theta and Prophet return forecasts are kept fixed at their within-regime forecast `reg_obj$fc` (not refiltered to $t$). Note also that `Regime_InvVar` weights regimes by in-sample return variance rather than forecast accuracy, acting as variance-weighted shrinkage toward zero return.
+   - Predicted multi-step return paths $\hat{r}_{t+1|t}, \dots, \hat{r}_{t+h|t}$ are combined across regimes via **`Regime_Equal`**, **`Regime_Recency`**, and **`Regime_InvVar`**, and compared against **`Current_Regime`**, **`PostBreak_AveW`** (Pesaran & Pick 2011), **`Rolling_52`**, **`Recursive_Full`**, and **`Naive_RW`** ($\hat{r} \equiv 0$).
+3. Reconstructed log-price and USD/bbl forecasts are computed by cumulating predicted returns from the known origin price: $\hat{y}_{t+h|t} = y_t + \sum_{k=1}^h \hat{r}_{t+k|t}$ and $\hat{P}_{t+h|t} = \exp(\hat{y}_{t+h|t})$.
+
+```{r regime-combo-engine}
+# Fit a base model on a stationary return vector and return both fit object and h-step forecast
+fit_stationary_model <- function(r_vec, r_dates, model_name, max_h) {
+  r_vec <- as.numeric(r_vec)
+  if (length(r_vec) < 8 || all(is.na(r_vec))) {
+    return(list(fit = NULL, fc = rep(0, max_h)))
+  }
+  tryCatch({
+    if (model_name == "ARIMA") {
+      fit <- auto.arima(r_vec, stepwise = TRUE, approximation = FALSE)
+      fc  <- as.numeric(forecast(fit, h = max_h)$mean)
+      list(fit = fit, fc = fc)
+    } else if (model_name == "ETS") {
+      fit <- ets(r_vec)
+      fc  <- as.numeric(forecast(fit, h = max_h)$mean)
+      list(fit = fit, fc = fc)
+    } else if (model_name == "Theta") {
+      fc  <- as.numeric(thetaf(r_vec, h = max_h)$mean)
+      list(fit = NULL, fc = fc)
+    } else if (model_name == "Prophet") {
+      df_p <- data.frame(ds = r_dates, y = r_vec)
+      fit  <- suppressMessages(suppressWarnings(
+        prophet(df_p,
+                yearly.seasonality  = FALSE,
+                weekly.seasonality  = FALSE,
+                daily.seasonality   = FALSE,
+                uncertainty.samples = 0)
+      ))
+      fut <- make_future_dataframe(fit, periods = max_h, freq = "week", include_history = FALSE)
+      fc  <- as.numeric(predict(fit, fut)$yhat)
+      # Guard against extreme return extrapolation (> +/-25%/wk on stationary returns)
+      fc  <- pmax(-0.25, pmin(0.25, fc))
+      list(fit = NULL, fc = fc)
+    } else {
+      stop("Unknown model")
+    }
+  }, error = function(e) list(fit = NULL, fc = rep(0, max_h)))
+}
+
+# Apply a historical regime's fitted ARIMA/ETS parameters to recent returns up to origin t
+apply_regime_model_at_t <- function(reg_obj, recent_r, model_name, max_h) {
+  if (is.null(reg_obj$fit)) return(reg_obj$fc)
+  tryCatch({
+    if (model_name == "ARIMA") {
+      refit <- Arima(recent_r, model = reg_obj$fit)
+      as.numeric(forecast(refit, h = max_h)$mean)
+    } else if (model_name == "ETS") {
+      refit <- ets(recent_r, model = reg_obj$fit, use.initial.values = FALSE)
+      as.numeric(forecast(refit, h = max_h)$mean)
+    } else {
+      reg_obj$fc
+    }
+  }, error = function(e) reg_obj$fc)
+}
+
+run_regime_pipeline <- function(y_log, y_usd, ret, dates, train_end, h_vec, min_reg, bp_step, decay) {
+  n           <- length(y_log)
+  max_h       <- max(h_vec)
+  base_models <- c("ARIMA", "ETS", "Theta", "Prophet")
+  all_origins <- train_end:(n - min(h_vec))
+  strat_names <- c("Regime_Equal", "Regime_Recency", "Regime_InvVar",
+                   "Current_Regime", "PostBreak_AveW", "Rolling_52", "Recursive_Full")
+
+  # Precompute leak-free breakpoints at checkpoints
+  checkpoints <- seq(train_end, max(all_origins), by = bp_step)
+  bp_cache    <- list()
+  bp_log      <- list()
+  for (cp in checkpoints) {
+    bp <- breakpoints(y ~ t, data = data.frame(y = y_log[1:cp], t = seq_len(cp)), h = min_reg)
+    ks <- as.integer(na.omit(bp$breakpoints))
+    bp_cache[[as.character(cp)]] <- ks
+    bp_log[[length(bp_log) + 1L]] <- data.frame(
+      checkpoint_t = cp, checkpoint_date = format(dates[cp]),
+      n_breaks = length(ks), n_regimes = length(ks) + 1L,
+      break_dates = if (length(ks)) paste(format(dates[ks]), collapse = ", ") else "-",
+      stringsAsFactors = FALSE
+    )
+  }
+  bp_history <- do.call(rbind, bp_log)
+  write.csv(bp_history, file.path(OUT, "0_recursive_breaks_log.csv"), row.names = FALSE)
+
+  # Storage: list[model][strategy] -> matrix [n_origins x max_h] of predicted RETURNS
+  n_orig <- length(all_origins)
+  pred_ret <- lapply(c(base_models, "Super_Combo"), function(m) {
+    out <- lapply(strat_names, function(s) matrix(NA_real_, nrow = n_orig, ncol = max_h))
+    names(out) <- strat_names
+    out
+  })
+  names(pred_ret) <- c(base_models, "Super_Combo")
+
+  # Cache fitted historical disjoint regimes whenever checkpoint changes
+  last_cp <- -1L
+  hist_fits <- NULL
+  hist_vars <- NULL
+  cur_breaks <- integer(0)
+
+  for (i in seq_along(all_origins)) {
+    orig <- all_origins[i]
+    cp   <- max(checkpoints[checkpoints <= orig])
+
+    if (cp != last_cp) {
+      cur_breaks <- bp_cache[[as.character(cp)]]
+      # Keep only breaks with at least min_reg observations remaining before orig (avoid tiny trailing regime)
+      # Note: if a break was detected at cp <= orig with h = min_reg, then cp - max(cur_breaks) >= min_reg, so orig - max(cur_breaks) >= min_reg automatically!
+      cuts_hist <- c(1L, cur_breaks)  # return indices start at 2 (since ret[1] is NA)
+      n_hist    <- length(cur_breaks)
+
+      hist_fits <- lapply(base_models, function(m) vector("list", n_hist))
+      names(hist_fits) <- base_models
+      hist_vars <- numeric(n_hist)
+
+      if (n_hist > 0L) {
+        for (r in seq_len(n_hist)) {
+          s_idx <- if (r == 1L) 2L else (cur_breaks[r - 1L] + 1L)
+          e_idx <- cur_breaks[r]
+          r_seg <- ret[s_idx:e_idx]
+          d_seg <- dates[s_idx:e_idx]
+          hist_vars[r] <- max(var(r_seg, na.rm = TRUE), 1e-6)
+          for (m in base_models) {
+            hist_fits[[m]][[r]] <- fit_stationary_model(r_seg, d_seg, m, max_h)
+          }
+        }
+      }
+      last_cp <- cp
+    }
+
+    # Current regime D_R: from (last break + 1) to orig
+    n_hist   <- length(cur_breaks)
+    R        <- n_hist + 1L
+    cur_start <- if (n_hist > 0L) (cur_breaks[n_hist] + 1L) else 2L
+    r_cur    <- ret[cur_start:orig]
+    d_cur    <- dates[cur_start:orig]
+    var_cur  <- max(var(r_cur, na.rm = TRUE), 1e-6)
+
+    # Recent stationary returns up to orig for state refiltering of historical ARIMA/ETS
+    refilt_start <- max(2L, orig - 51L)
+    r_recent     <- ret[refilt_start:orig]
+
+    # Weights across R disjoint regimes
+    w_eq  <- rep(1 / R, R)
+    w_rec <- decay^((R - 1L):0L); w_rec <- w_rec / sum(w_rec)
+    all_vars <- c(hist_vars, var_cur)
+    w_iv  <- (1 / all_vars) / sum(1 / all_vars)
+
+    # Post-break start indices for Pesaran-Pick AveW: 2, tau_1+1, ..., tau_m+1
+    pb_starts <- c(2L, if (n_hist > 0L) cur_breaks + 1L else integer(0))
+
+    # Rolling-52 and Recursive-Full slices (on stationary returns)
+    r_r52  <- ret[max(2L, orig - 51L):orig]
+    d_r52  <- dates[max(2L, orig - 51L):orig]
+    r_rec  <- ret[2L:orig]
+    d_rec  <- dates[2L:orig]
+
+    for (m in base_models) {
+      # 1. Disjoint regimes D_1 .. D_R
+      reg_mat <- matrix(0, nrow = R, ncol = max_h)
+      if (n_hist > 0L) {
+        for (r in seq_len(n_hist)) {
+          reg_mat[r, ] <- apply_regime_model_at_t(hist_fits[[m]][[r]], r_recent, m, max_h)
+        }
+      }
+      cur_obj      <- fit_stationary_model(r_cur, d_cur, m, max_h)
+      reg_mat[R, ] <- cur_obj$fc
+
+      pred_ret[[m]][["Regime_Equal"]][i, ]   <- as.numeric(crossprod(w_eq,  reg_mat))
+      pred_ret[[m]][["Regime_Recency"]][i, ] <- as.numeric(crossprod(w_rec, reg_mat))
+      pred_ret[[m]][["Regime_InvVar"]][i, ]  <- as.numeric(crossprod(w_iv,  reg_mat))
+      pred_ret[[m]][["Current_Regime"]][i, ] <- cur_obj$fc
+
+      # 2. Pesaran-Pick expanding post-break AveW
+      pb_mat <- matrix(0, nrow = length(pb_starts), ncol = max_h)
+      for (p_idx in seq_along(pb_starts)) {
+        st <- pb_starts[p_idx]
+        if (st == cur_start) {
+          pb_mat[p_idx, ] <- cur_obj$fc
+        } else {
+          pb_mat[p_idx, ] <- fit_stationary_model(ret[st:orig], dates[st:orig], m, max_h)$fc
+        }
+      }
+      pred_ret[[m]][["PostBreak_AveW"]][i, ] <- colMeans(pb_mat, na.rm = TRUE)
+
+      # 3. Baselines on stationary returns
+      pred_ret[[m]][["Rolling_52"]][i, ]     <- fit_stationary_model(r_r52, d_r52, m, max_h)$fc
+      pred_ret[[m]][["Recursive_Full"]][i, ] <- pb_mat[1, ]  # pb_starts[1] == 2L == full recursive!
+    }
+
+    # Super_Combo: equal-weight average across ARIMA + ETS + Theta + Prophet for each strategy
+    for (s in strat_names) {
+      pred_ret[["Super_Combo"]][[s]][i, ] <- colMeans(rbind(
+        pred_ret[["ARIMA"]][[s]][i, ],
+        pred_ret[["ETS"]][[s]][i, ],
+        pred_ret[["Theta"]][[s]][i, ],
+        pred_ret[["Prophet"]][[s]][i, ]
+      ), na.rm = TRUE)
+    }
+  }
+
+  # Reconstruct log-price and USD/bbl forecasts by cumulating predicted returns from y_log[origin]
+  records <- list()
+  rec_i   <- 0L
+  for (m in c(base_models, "Super_Combo")) {
+    for (s in strat_names) {
+      rmat    <- pred_ret[[m]][[s]]
+      cum_mat <- t(apply(rmat, 1, cumsum))  # [n_orig x max_h]: sum_{k=1}^h r_hat(t+k|t)
+      for (h in h_vec) {
+        valid_i <- which(all_origins + h <= n)
+        origins <- all_origins[valid_i]
+        targets <- origins + h
+        p_ret_h <- rmat[valid_i, h]
+        p_log_h <- y_log[origins] + cum_mat[valid_i, h]
+        rec_i   <- rec_i + 1L
+        records[[rec_i]] <- data.frame(
+          model = m, strategy = s, h = h,
+          origin_idx = origins, target_idx = targets,
+          target_date = dates[targets],
+          actual_ret = ret[targets], pred_ret = p_ret_h,
+          actual_log = y_log[targets], pred_log = p_log_h,
+          actual_usd = y_usd[targets], pred_usd = exp(p_log_h),
+          stringsAsFactors = FALSE
+        )
+      }
+    }
+  }
+
+  # Naive RW benchmark (r_hat = 0 => y_hat(t+h) = y_t)
+  for (h in h_vec) {
+    origins <- train_end:(n - h)
+    targets <- origins + h
+    rec_i   <- rec_i + 1L
+    records[[rec_i]] <- data.frame(
+      model = "Naive", strategy = "Naive_RW", h = h,
+      origin_idx = origins, target_idx = targets,
+      target_date = dates[targets],
+      actual_ret = ret[targets], pred_ret = 0,
+      actual_log = y_log[targets], pred_log = y_log[origins],
+      actual_usd = y_usd[targets], pred_usd = y_usd[origins],
+      stringsAsFactors = FALSE
+    )
+  }
+
+  list(fc = do.call(rbind, records), bp_history = bp_history)
+}
+
+t0 <- Sys.time()
+res <- run_regime_pipeline(y_log, y_usd, ret, dates, TRAIN_END, H_VEC, MIN_REGIME, BP_STEP, RECENCY_DECAY)
+fc_all <- res$fc
+cat(sprintf("Completed %d forecast rows in %.1f sec\n",
+            nrow(fc_all), as.numeric(difftime(Sys.time(), t0, units = "secs"))))
+cat("\nLeak-free recursive breakpoint evolution:\n")
+print(res$bp_history, row.names = FALSE)
+write.csv(fc_all, file.path(OUT, "forecasts_all.csv"), row.names = FALSE)
+```
+
+---
+
+## Cell 4: Comprehensive Error Metrics (Returns, Reconstructed Log-Price & USD/bbl) + DM Tests
+
+```{r metrics-and-dm}
+scale_ret <- mean(abs(diff(ret[2:TRAIN_END])))
+scale_log <- mean(abs(diff(y_log[1:TRAIN_END])))
+
+metrics <- fc_all %>%
+  mutate(
+    err_ret = actual_ret - pred_ret,
+    err_log = actual_log - pred_log,
+    err_usd = actual_usd - pred_usd
+  ) %>%
+  group_by(h, model, strategy) %>%
+  summarise(
+    n_eval    = sum(!is.na(err_log)),
+    RMSE_ret  = sqrt(mean(err_ret^2, na.rm = TRUE)),
+    MAE_ret   = mean(abs(err_ret), na.rm = TRUE),
+    RMSE_log  = sqrt(mean(err_log^2, na.rm = TRUE)),
+    MAE_log   = mean(abs(err_log), na.rm = TRUE),
+    MASE_log  = MAE_log / scale_log,
+    ME_log    = mean(err_log, na.rm = TRUE),
+    RMSE_usd  = sqrt(mean(err_usd^2, na.rm = TRUE)),
+    MAE_usd   = mean(abs(err_usd), na.rm = TRUE),
+    MAPE_pct  = 100 * mean(abs(err_usd) / actual_usd, na.rm = TRUE),
+    sMAPE_pct = 100 * mean(2 * abs(err_usd) / (abs(actual_usd) + abs(pred_usd)), na.rm = TRUE),
+    ME_usd    = mean(err_usd, na.rm = TRUE),
+    .groups   = "drop"
+  ) %>%
+  group_by(h) %>%
+  arrange(RMSE_log, .by_group = TRUE) %>%
+  mutate(
+    rank_RMSE_log = row_number(),
+    rank_RMSE_ret = rank(RMSE_ret, ties.method = "min"),
+    rank_RMSE_usd = rank(RMSE_usd, ties.method = "min")
+  ) %>%
+  ungroup()
+
+safe_dm <- function(e1, e2, h) {
+  ok <- !is.na(e1) & !is.na(e2)
+  e1 <- e1[ok]; e2 <- e2[ok]
+  if (length(e1) < 10 || all(abs(e1 - e2) < 1e-12)) return(c(stat = NA_real_, p = NA_real_))
+  res <- tryCatch(dm.test(e1, e2, h = h, power = 2), error = function(e) NULL)
+  if (is.null(res)) return(c(stat = NA_real_, p = NA_real_))
+  c(stat = unname(as.numeric(res$statistic)), p = unname(as.numeric(res$p.value)))
+}
+
+best_by_h <- metrics %>% filter(rank_RMSE_log == 1)
+
+dm_rows <- list()
+for (i in seq_len(nrow(metrics))) {
+  r <- metrics[i, ]
+  e_cand <- fc_all %>%
+    filter(h == r$h, model == r$model, strategy == r$strategy) %>%
+    arrange(target_idx) %>% mutate(err = actual_log - pred_log) %>% pull(err)
+
+  # DM vs Recursive_Full (same model)
+  if (r$model != "Naive" && r$strategy != "Recursive_Full") {
+    e_rec <- fc_all %>%
+      filter(h == r$h, model == r$model, strategy == "Recursive_Full") %>%
+      arrange(target_idx) %>% mutate(err = actual_log - pred_log) %>% pull(err)
+    dm_rec <- safe_dm(e_cand, e_rec, r$h)
+  } else {
+    dm_rec <- c(stat = NA_real_, p = NA_real_)
+  }
+
+  # DM vs Naive_RW
+  if (r$model != "Naive") {
+    e_nv <- fc_all %>%
+      filter(h == r$h, model == "Naive") %>%
+      arrange(target_idx) %>% mutate(err = actual_log - pred_log) %>% pull(err)
+    dm_nv <- safe_dm(e_cand, e_nv, r$h)
+  } else {
+    dm_nv <- c(stat = NA_real_, p = NA_real_)
+  }
+
+  dm_rows[[i]] <- data.frame(
+    DM_vs_rec_stat   = round(dm_rec["stat"], 3),
+    DM_vs_rec_p      = signif(dm_rec["p"], 3),
+    DM_vs_naive_stat = round(dm_nv["stat"], 3),
+    DM_vs_naive_p    = signif(dm_nv["p"], 3)
+  )
+}
+
+metrics_full <- bind_cols(metrics, bind_rows(dm_rows))
+write.csv(metrics_full, file.path(OUT, "metrics_by_horizon.csv"), row.names = FALSE)
+write.csv(best_by_h,    file.path(OUT, "best_models_by_horizon.csv"), row.names = FALSE)
+
+cat("=== BEST MODEL x REGIME STRATEGY PER HORIZON ===\n")
+print(as.data.frame(
+  metrics_full %>%
+    filter(rank_RMSE_log == 1) %>%
+    select(h, model, strategy, n_eval, RMSE_ret, RMSE_log, MAE_log, MASE_log,
+           RMSE_usd, MAE_usd, MAPE_pct, sMAPE_pct, DM_vs_rec_p, DM_vs_naive_p)
+), row.names = FALSE)
+
+for (hh in H_VEC) {
+  cat(sprintf("\n==================== TOP 12 AT HORIZON h = %d ====================\n", hh))
+  tab <- metrics_full %>%
+    filter(h == hh) %>%
+    slice_head(n = 12) %>%
+    select(rank_RMSE_log, model, strategy, RMSE_ret, RMSE_log, MAE_log, RMSE_usd, MAE_usd, MAPE_pct, DM_vs_rec_p, DM_vs_naive_p) %>%
+    mutate(across(c(RMSE_ret, RMSE_log, MAE_log), ~ round(.x, 4)),
+           RMSE_usd = round(RMSE_usd, 2), MAE_usd = round(MAE_usd, 2), MAPE_pct = round(MAPE_pct, 2))
+  print(as.data.frame(tab), row.names = FALSE)
+}
+
+# Strategy-level summary (does within-regime combination beat Recursive_Full and Rolling_52?)
+strat_summary <- metrics_full %>%
+  filter(model != "Naive") %>%
+  select(h, model, strategy, RMSE_log) %>%
+  pivot_wider(names_from = strategy, values_from = RMSE_log) %>%
+  mutate(
+    InvVar_vs_Rec_pct  = round(100 * (Regime_InvVar  - Recursive_Full) / Recursive_Full, 2),
+    Equal_vs_Rec_pct   = round(100 * (Regime_Equal   - Recursive_Full) / Recursive_Full, 2),
+    Recency_vs_Rec_pct = round(100 * (Regime_Recency - Recursive_Full) / Recursive_Full, 2),
+    AveW_vs_Rec_pct    = round(100 * (PostBreak_AveW - Recursive_Full) / Recursive_Full, 2)
+  )
+cat("\n=== REGIME COMBINATION VS RECURSIVE_FULL (% CHANGE IN LOG RMSE; NEGATIVE = BETTER) ===\n")
+print(as.data.frame(strat_summary), row.names = FALSE)
+write.csv(strat_summary, file.path(OUT, "regime_vs_recursive_summary.csv"), row.names = FALSE)
+```
+
+---
+
+## Cell 5: Per-Horizon Forecast Plots & Cross-Strategy Comparison
+
+```{r plots, fig.width=10, fig.height=5.0}
+model_cols <- c(
+  "Actual"      = "#111827",
+  "ARIMA"       = "#1E2D40",
+  "ETS"         = "#2b6cb0",
+  "Theta"       = "#d97706",
+  "Prophet"     = "#7c3aed",
+  "Super_Combo" = "#0f766e",
+  "Naive"       = "#94a3b8"
+)
+
+for (hh in H_VEC) {
+  top_per_model <- metrics_full %>%
+    filter(h == hh) %>%
+    group_by(model) %>%
+    slice_min(RMSE_log, n = 1, with_ties = FALSE) %>%
+    ungroup()
+  winner <- top_per_model %>% slice_min(RMSE_log, n = 1, with_ties = FALSE)
+
+  actual_df <- fc_all %>%
+    filter(h == hh, model == winner$model, strategy == winner$strategy) %>%
+    transmute(date = target_date, series = "Actual", val_usd = actual_usd, lw = 0.90, lt = "solid")
+
+  pred_df <- fc_all %>%
+    filter(h == hh) %>%
+    inner_join(top_per_model %>% select(model, strategy, RMSE_log), by = c("model", "strategy")) %>%
+    mutate(
+      is_win = (model == winner$model & strategy == winner$strategy),
+      series = ifelse(is_win,
+                      sprintf("WINNER: %s [%s] (RMSE=%.4f)", model, strategy, RMSE_log),
+                      sprintf("%s [%s] (RMSE=%.4f)", model, strategy, RMSE_log)),
+      lw = ifelse(is_win, 0.85, 0.48),
+      lt = ifelse(model == "Naive", "dotted", ifelse(is_win, "solid", "dashed"))
+    ) %>%
+    transmute(date = target_date, series, val_usd = pred_usd, lw, lt)
+
+  pal <- c("Actual" = "#111827")
+  for (r in seq_len(nrow(top_per_model))) {
+    m <- top_per_model$model[r]; st <- top_per_model$strategy[r]; rv <- top_per_model$RMSE_log[r]
+    lbl <- ifelse(m == winner$model && st == winner$strategy,
+                  sprintf("WINNER: %s [%s] (RMSE=%.4f)", m, st, rv),
+                  sprintf("%s [%s] (RMSE=%.4f)", m, st, rv))
+    pal[lbl] <- ifelse(m == winner$model && st == winner$strategy, "#d43c3d", model_cols[m])
+  }
+
+  p <- ggplot(bind_rows(actual_df, pred_df), aes(date, val_usd, colour = series, linewidth = lw, linetype = lt)) +
+    geom_line() +
+    scale_colour_manual(values = pal, name = NULL) +
+    scale_linewidth_identity() +
+    scale_linetype_identity() +
+    scale_x_date(date_breaks = "4 months", date_labels = "%b\n%Y") +
+    scale_y_continuous(labels = label_dollar(accuracy = 1)) +
+    labs(
+      title    = sprintf("Stationary Regime-Combo WTI — Horizon h = %d Week(s) | Winner: %s [%s]", hh, winner$model, winner$strategy),
+      subtitle = sprintf("Log RMSE = %.4f (Ret RMSE = %.4f) | USD RMSE = $%.2f, MAE = $%.2f, MAPE = %.2f%%, sMAPE = %.2f%%",
+                         winner$RMSE_log, winner$RMSE_ret, winner$RMSE_usd, winner$MAE_usd, winner$MAPE_pct, winner$sMAPE_pct),
+      x = NULL, y = "Reconstructed WTI Price (USD/bbl)"
+    ) +
+    theme_minimal(base_size = 10.2) +
+    theme(plot.title = element_text(face = "bold", colour = "#1E2D40"),
+          plot.subtitle = element_text(colour = "#4a5568", size = 8.8),
+          legend.position = "bottom", legend.text = element_text(size = 7.7),
+          panel.grid.minor = element_blank()) +
+    guides(colour = guide_legend(ncol = 3, override.aes = list(linewidth = 0.9)))
+
+  ggsave(file.path(OUT, sprintf("plot_h%d_regime_forecasts.png", hh)), p, width = 10, height = 5.0, dpi = 300)
+  print(p)
+}
+
+# Cross-horizon RMSE comparison across all 7 strategies & 5 models
+naive_ref <- metrics_full %>%
+  filter(model == "Naive") %>%
+  transmute(h_lab = factor(paste0("h = ", h, " week(s)"), levels = paste0("h = ", H_VEC, " week(s)")),
+            RMSE_log)
+
+p_comp <- metrics_full %>%
+  filter(model != "Naive") %>%
+  mutate(
+    h_lab    = factor(paste0("h = ", h, " week(s)"), levels = paste0("h = ", H_VEC, " week(s)")),
+    strategy = factor(strategy, levels = c("Regime_InvVar", "Regime_Recency", "Regime_Equal",
+                                           "PostBreak_AveW", "Current_Regime", "Rolling_52", "Recursive_Full")),
+    model    = factor(model, levels = c("ARIMA", "ETS", "Theta", "Prophet", "Super_Combo"))
+  ) %>%
+  ggplot(aes(x = strategy, y = RMSE_log, fill = model)) +
+  geom_col(position = position_dodge(width = 0.80), width = 0.74) +
+  geom_hline(data = naive_ref, aes(yintercept = RMSE_log),
+             colour = "#d43c3d", linetype = "dashed", linewidth = 0.65) +
+  facet_wrap(~ h_lab, scales = "free_y", ncol = 3) +
+  scale_fill_manual(values = model_cols[c("ARIMA", "ETS", "Theta", "Prophet", "Super_Combo")], name = "Model") +
+  labs(
+    title    = "Stationary-Return WTI: Reconstructed Log-Price RMSE Across Regime-Combination Strategies",
+    subtitle = "Red dashed line = Naive RW benchmark | All models fitted strictly on stationary diff(log(price))",
+    x = NULL, y = "Reconstructed Log-Price RMSE"
+  ) +
+  theme_minimal(base_size = 9.8) +
+  theme(plot.title = element_text(face = "bold", colour = "#1E2D40"),
+        plot.subtitle = element_text(colour = "#4a5568", size = 8.8),
+        axis.text.x = element_text(angle = 32, hjust = 1),
+        legend.position = "bottom", panel.grid.minor = element_blank(),
+        strip.text = element_text(face = "bold", colour = "#1E2D40", size = 10))
+
+ggsave(file.path(OUT, "plot_rmse_regime_strategies.png"), p_comp, width = 10.8, height = 4.8, dpi = 300)
+p_comp
+
+# Error trajectory for the horizon winner
+err_df <- fc_all %>%
+  inner_join(best_by_h %>% select(h, model, strategy, RMSE_log, RMSE_usd, ME_usd), by = c("h", "model", "strategy")) %>%
+  mutate(
+    err_usd = actual_usd - pred_usd,
+    panel   = factor(sprintf("h = %d: %s [%s]  |  Log RMSE = %.4f | USD RMSE = $%.2f, Bias = $%+.2f",
+                             h, model, strategy, RMSE_log, RMSE_usd, ME_usd),
+                     levels = sprintf("h = %d: %s [%s]  |  Log RMSE = %.4f | USD RMSE = $%.2f, Bias = $%+.2f",
+                                      best_by_h$h, best_by_h$model, best_by_h$strategy,
+                                      best_by_h$RMSE_log, best_by_h$RMSE_usd, best_by_h$ME_usd))
+  )
+
+p_err <- ggplot(err_df, aes(target_date, err_usd)) +
+  geom_hline(yintercept = 0, colour = "#64748b", linetype = "dashed", linewidth = 0.5) +
+  geom_col(fill = "#1E2D40", alpha = 0.72, width = 5) +
+  facet_wrap(~ panel, ncol = 1, scales = "free_y") +
+  scale_x_date(date_breaks = "6 months", date_labels = "%b %Y") +
+  scale_y_continuous(labels = label_dollar(accuracy = 1)) +
+  labs(
+    title    = "WTI Stationary Regime-Combo: Forecast Errors (USD/bbl) for Horizon Winners",
+    subtitle = "Positive bars = under-prediction (actual > forecast); negative bars = over-prediction",
+    x = NULL, y = "Forecast error (USD/bbl)"
+  ) +
+  theme_minimal(base_size = 10) +
+  theme(plot.title = element_text(face = "bold", colour = "#1E2D40"),
+        plot.subtitle = element_text(colour = "#4a5568", size = 9),
+        plot.margin = margin(8, 22, 8, 8),
+        panel.grid.minor = element_blank(),
+        strip.text = element_text(face = "bold", colour = "#1E2D40", size = 9.2))
+
+ggsave(file.path(OUT, "plot_errors_regime_winners.png"), p_err, width = 9.5, height = 6.2, dpi = 300)
+p_err
+```
